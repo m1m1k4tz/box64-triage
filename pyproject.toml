@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "box64-triage"
+version = "0.1.0"
+description = "Automated RCA triage router, fast Ninja+mold+ccache agent build profile, and wrapperhelper pipeline orchestrating box64-wrapper-diff, box64-opcode-matrix, and box64-dynarec-oracle."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+  { name = "Alexander Arnold" },
+]
+keywords = ["box64", "triage", "rca", "dynarec", "wrapper", "elf", "cmake", "ninja", "mold", "ccache"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Software Development :: Debuggers",
+]
+
+[project.scripts]
+box64-triage = "box64_triage.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
