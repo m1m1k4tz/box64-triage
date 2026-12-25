@@ -11,11 +11,13 @@ import sys
 
 from .bench import (
     MICRO_KERNELS,
+    compare_bench_reports,
     render_bench_markdown,
     run_macro_bench,
     run_micro_bench,
 )
 from .builder import configure_and_build_agent, default_build_dir, generate_warm_wine_script
+from .pr_test import DEFAULT_UPSTREAM_URL, render_pr_test_markdown, run_pr_regression_test
 from .qemu import probe_all_rv64_profiles
 from .report import render_rca_markdown, write_rca_bundle
 from .router import BOX32_AB_PRESETS, run_ab_pipeline, run_triage_pipeline, run_wrapper_pipeline
@@ -227,6 +229,29 @@ def _cmd_bench(args: argparse.Namespace) -> int:
                 sys.stdout.write(f"{k.name:20s} [{k.category:8s}] ({tag}{m32_tag}) {k.description}\n")
         return 0
 
+    if args.compare_json:
+        base_path, cand_path = Path(args.compare_json[0]), Path(args.compare_json[1])
+        base_rep = json.loads(base_path.read_text(encoding="utf-8"))
+        cand_rep = json.loads(cand_path.read_text(encoding="utf-8"))
+        report = compare_bench_reports(
+            base_rep,
+            cand_rep,
+            base_label=base_path.name,
+            cand_label=cand_path.name,
+        )
+        if args.out:
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        if args.format == "json":
+            if args.compact:
+                sys.stdout.write(json.dumps(report, separators=(",", ":")) + "\n")
+            else:
+                sys.stdout.write(json.dumps(report, indent=2) + "\n")
+        else:
+            sys.stdout.write(render_bench_markdown(report))
+        return 0 if report.get("status") == "pass" else 1
+
     target_cmd = list(args.cmd)
     if target_cmd and target_cmd[0] == "--":
         target_cmd = target_cmd[1:]
@@ -288,6 +313,57 @@ def _cmd_bench(args: argparse.Namespace) -> int:
             sys.stdout.write(json.dumps(report, indent=2) + "\n")
     else:
         sys.stdout.write(render_bench_markdown(report))
+
+    return 0 if report.get("status") == "pass" else 1
+
+
+def _cmd_pr_test(args: argparse.Namespace) -> int:
+    if not args.box64_repo:
+        print("error: --box64-repo (or $BOX64_REPO) is required", file=sys.stderr)
+        return 2
+    if args.pr is None and not args.head_ref:
+        print("error: provide either --pr <NUMBER> or --head-ref <REF>", file=sys.stderr)
+        return 2
+
+    report = run_pr_regression_test(
+        args.box64_repo,
+        pr_number=args.pr,
+        remote_url=args.remote_url,
+        base_ref=args.base_ref,
+        head_ref=args.head_ref,
+        work_dir=args.work_dir,
+        arch=args.arch,
+        box32=args.box32,
+        c_compiler=args.cc,
+        c_flags=args.c_flags,
+        jobs=args.jobs,
+        cmake_args=args.cmake_arg,
+        run_ctest=not args.skip_ctest,
+        ctest_regex=args.ctest_regex,
+        ctest_timeout=args.ctest_timeout,
+        asm=args.asm,
+        hex_bytes=args.hex_bytes,
+        box32_preset=args.box32_preset,
+        bench_kernels=args.bench_kernels,
+        rv64_profile=args.rv64_profile,
+        rv64_profiles=args.rv64_profiles,
+        nativeflags=args.nativeflags,
+        tools_root=args.tools_root,
+        timeout=args.timeout,
+    )
+
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    if args.format == "json":
+        if args.compact:
+            sys.stdout.write(json.dumps(report, separators=(",", ":")) + "\n")
+        else:
+            sys.stdout.write(json.dumps(report, indent=2) + "\n")
+    else:
+        sys.stdout.write(render_pr_test_markdown(report))
 
     return 0 if report.get("status") == "pass" else 1
 
@@ -477,6 +553,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="List all built-in micro-kernels and exit.",
     )
     p_bench.add_argument(
+        "--compare-json",
+        nargs=2,
+        metavar=("BASE_JSON", "CAND_JSON"),
+        default=None,
+        help="Compare two previously saved box64-triage bench JSON reports without re-running.",
+    )
+    p_bench.add_argument(
         "--kernels",
         default=None,
         help="Micro-kernel selection ('default', 'all', or comma-separated kernel names).",
@@ -511,7 +594,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--no-dynarec-test", action="store_true", help="Disable BOX64_DYNAREC_TEST on micro-kernels.")
     p_bench.add_argument("--no-compare-native", action="store_true", help="Disable native x86_64 comparison on micro-kernels.")
     p_bench.add_argument("--strict-mxcsr-flags", action="store_true", help="Do not ignore sticky MXCSR exception bits on micro-kernels.")
-    p_bench.add_argument("-j", "--jobs", type=int, default=None, help="Parallel worker threads forwarded to box64-dynarec-oracle.")
+    p_bench.add_argument("-j", "--jobs", type=int, default=None, help="Parallel worker threads across kernels and oracle sweeps.")
     p_bench.add_argument("--env", action="append", default=[], help="Extra KEY=VAL env override for macro runs (repeatable).")
     p_bench.add_argument("--timeout", type=float, default=120.0, help="Per-invocation timeout in seconds (default: 120).")
     p_bench.add_argument("--format", choices=("markdown", "json"), default="markdown")
@@ -519,6 +602,48 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("-o", "--out", default=None, help="Optional path to save the full structured JSON report.")
     p_bench.add_argument("cmd", nargs=argparse.REMAINDER, help="Optional macro guest command after '--'.")
     p_bench.set_defaults(func=_cmd_bench)
+
+    # pr-test (Automated out-of-tree exact-base vs PR-head regression harness)
+    p_pr = sub.add_parser(
+        "pr-test",
+        help="Automate out-of-tree exact-base vs PR-head clone, Ninja+ccache build, ctest, and optional A/B or micro-bench diff.",
+    )
+    p_pr.add_argument("--pr", type=int, default=None, help="Upstream GitHub PR number to fetch (pull/<N>/head).")
+    p_pr.add_argument(
+        "--remote-url",
+        default=DEFAULT_UPSTREAM_URL,
+        help=f"Git remote URL to fetch PR refs from (default: {DEFAULT_UPSTREAM_URL}).",
+    )
+    p_pr.add_argument("--base-ref", default=None, help="Explicit base git ref/SHA (default: merge-base or HEAD^1).")
+    p_pr.add_argument("--head-ref", default=None, help="Explicit head git ref/SHA (alternative to --pr).")
+    p_pr.add_argument(
+        "--box64-repo",
+        default=os.environ.get("BOX64_REPO"),
+        help="Local Box64 git repo used as read-only shared clone source (default: $BOX64_REPO).",
+    )
+    p_pr.add_argument("--work-dir", default=None, help="Isolated out-of-tree workspace (default: /tmp/box64-pr-test-pr-<N>).")
+    p_pr.add_argument("--arch", choices=("x86_64", "arm64", "rv64", "la64", "ppc64le"), default=None)
+    p_pr.add_argument("--box32", action="store_true", help="Build both base and PR head with -DBOX32=ON.")
+    p_pr.add_argument("--cc", default=None, help="Explicit C compiler.")
+    p_pr.add_argument("--c-flags", default="-O1 -g1", help="CMAKE_C_FLAGS (default: '-O1 -g1').")
+    p_pr.add_argument("-j", "--jobs", type=int, default=None, help="Parallel build/ctest/bench jobs.")
+    p_pr.add_argument("--cmake-arg", action="append", default=[], help="Extra CMake argument (repeatable).")
+    p_pr.add_argument("--skip-ctest", action="store_true", help="Skip running ctest on base and head builds.")
+    p_pr.add_argument("--ctest-regex", default=None, help="Optional regex filter forwarded to ctest -R.")
+    p_pr.add_argument("--ctest-timeout", type=float, default=300.0, help="CTest timeout per build in seconds.")
+    p_pr.add_argument("--asm", default=None, help="Optional assembly snippet for oracle A/B diff between base and PR.")
+    p_pr.add_argument("--hex", dest="hex_bytes", default=None, help="Optional raw hex bytes for oracle A/B diff.")
+    p_pr.add_argument("--box32-preset", choices=sorted(BOX32_AB_PRESETS.keys()), default=None)
+    p_pr.add_argument("--bench-kernels", default=None, help="Optional micro-bench kernel spec to A/B diff between base and PR.")
+    p_pr.add_argument("--rv64-profile", default=None)
+    p_pr.add_argument("--rv64-profiles", default=None)
+    p_pr.add_argument("--nativeflags", type=int, choices=(0, 1), default=None)
+    p_pr.add_argument("--tools-root", default=None)
+    p_pr.add_argument("--timeout", type=float, default=120.0)
+    p_pr.add_argument("--format", choices=("markdown", "json"), default="markdown")
+    p_pr.add_argument("--compact", action="store_true")
+    p_pr.add_argument("-o", "--out", default=None, help="Optional path to write full JSON report.")
+    p_pr.set_defaults(func=_cmd_pr_test)
 
     return parser
 
@@ -528,7 +653,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.func(args)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
