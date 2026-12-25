@@ -274,6 +274,94 @@ class TestBox32WrapperRoutingAndAbForwarding(unittest.TestCase):
         self.assertEqual(payload["status"], "pass")
         self.assertIn("--m32", captured_cmd)
 
+    def test_wrapper_pipeline_32bit_fallback_and_rv64_note(self) -> None:
+        from box64_triage.router import run_wrapper_pipeline
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            repo = tdp / "box64"
+            (repo / "src" / "wrapped32").mkdir(parents=True)
+            (repo / "src" / "wrapped32" / "wrappedlibc_private.h").write_text("// empty\n", encoding="utf-8")
+            (repo / "wrapperhelper").mkdir(parents=True)
+            (repo / "wrapperhelper" / "example-libc.h").write_text("#include <event.h>\n", encoding="utf-8")
+            log_file = tdp / "crash32.log"
+            log_file.write_text("Error: PltResolver32: Symbol abs not found\n", encoding="utf-8")
+
+            fake_wdiff_json = {
+                "log": {"is_32bit": True},
+                "resolved_matches": [
+                    {
+                        "symbol": "abs",
+                        "library_name": "libc.so.6",
+                        "so_path": "/lib32/libc.so.6",
+                        "private_header": str(repo / "src" / "wrapped" / "wrappedlibc_private.h"),
+                        "status": "missing",
+                        "elf_symbol": {"stub": "//GO(abs, "},
+                    },
+                    {
+                        "symbol": "strtol",
+                        "library_name": "libc.so.6",
+                        "so_path": "/lib32/libc.so.6",
+                        "private_header": str(repo / "src" / "wrapped" / "wrappedlibc_private.h"),
+                        "status": "missing",
+                        "elf_symbol": {"stub": "//GO(strtol, "},
+                    },
+                ],
+            }
+
+            wh_calls: list[list[str]] = []
+
+            def _fake_subproc(cmd, **_kw):
+                m = mock.MagicMock()
+                m.stderr = ""
+                if "from-log" in cmd:
+                    m.returncode = 0
+                    m.stdout = json.dumps(fake_wdiff_json)
+                    return m
+                if "merge" in cmd:
+                    m.returncode = 0
+                    m.stdout = ""
+                    return m
+                wh_calls.append(list(cmd))
+                m.returncode = 0
+                # First call with example-libc.h simulates missing event.h (rc=0, no output file)
+                if "example-libc.h" in cmd[-3]:
+                    m.stdout = "Error: example-libc.h:20: failed to open event.h\n"
+                    return m
+                # Second call with synthesized minimal_libc_support.h writes solved lines
+                Path(cmd[-1]).write_text(
+                    "// SPDX\n#if 0\n#endif\nGO(abs, iFi)\nGO(strtol, lFpbp_i)\n",
+                    encoding="utf-8",
+                )
+                m.stdout = ""
+                return m
+
+            with (
+                mock.patch("box64_triage.router.discover_tool", return_value=["python3", "/tmp/wdiff.py"]),
+                mock.patch(
+                    "box64_triage.router._ensure_tmp_wrapperhelper",
+                    return_value=(tdp / "wh" / "bin" / "wrapperhelper", None),
+                ),
+                mock.patch("box64_triage.router.subprocess.run", side_effect=_fake_subproc),
+            ):
+                res = run_wrapper_pipeline(
+                    log_file,
+                    repo,
+                    tdp / "out",
+                    target_arch="rv64",
+                )
+
+            self.assertTrue(res.wrapperhelper_ran)
+            self.assertEqual(len(wh_calls), 2)
+            self.assertIn("-32", wh_calls[0])
+            self.assertTrue(wh_calls[1][-3].endswith("minimal_libc_support.h"))
+            by_sym = {c.symbol: c for c in res.candidates}
+            self.assertEqual(by_sym["abs"].classification, "trivial")
+            self.assertEqual(by_sym["strtol"].classification, "complex")
+            self.assertIn("wrapped32", by_sym["abs"].private_header)
+            self.assertTrue(any("minimal stdlib support header" in n for n in res.wrapperhelper_notes))
+            self.assertTrue(any("aarch64 LP64" in n and "rv64" in n for n in res.wrapperhelper_notes))
+
 
 if __name__ == "__main__":
     unittest.main()

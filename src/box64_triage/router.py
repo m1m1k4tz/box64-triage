@@ -289,6 +289,24 @@ def classify_solved_wrapper_line(
     return ("complex", f"Requires custom {macro} implementation ({rest})")
 
 
+def _synthesize_minimal_libc_support_header(out_path: Path) -> Path:
+    """Create a self-contained libc support header in /tmp without optional deps like libevent."""
+    h = out_path / "minimal_libc_support.h"
+    h.write_text(
+        "#include <stdlib.h>\n"
+        "#include <stdio.h>\n"
+        "#include <string.h>\n"
+        "#include <time.h>\n"
+        "#include <sys/types.h>\n"
+        "#include <sys/stat.h>\n"
+        "#include <unistd.h>\n"
+        "#include <fcntl.h>\n"
+        "#include <math.h>\n",
+        encoding="utf-8",
+    )
+    return h
+
+
 def run_wrapper_pipeline(
     stderr_log: str | Path,
     box64_repo: str | Path,
@@ -297,6 +315,7 @@ def run_wrapper_pipeline(
     tools_root: str | Path | None = None,
     support_header: str | Path | None = None,
     bits: int | None = None,
+    target_arch: str | None = None,
     so_search_dirs: list[str] | None = None,
     auto_apply: bool = False,
     build_dir: str | Path | None = None,
@@ -380,10 +399,15 @@ def run_wrapper_pipeline(
     solved_by_sym: dict[str, str] = {}
     wrapperhelper_ran = False
     sup_path = Path(support_header).resolve() if support_header else None
+    auto_selected_libc_header = False
     if sup_path is None and any(m["library_name"].startswith("libc.so") for m in resolved_matches):
         cand_libc_h = repo / "wrapperhelper" / "example-libc.h"
         if cand_libc_h.is_file():
             sup_path = cand_libc_h
+            auto_selected_libc_header = True
+        else:
+            sup_path = _synthesize_minimal_libc_support_header(out_path)
+            auto_selected_libc_header = True
 
     if sup_path and sup_path.is_file() and resolved_matches:
         bin_wh, wh_err = _ensure_tmp_wrapperhelper(repo, out_path)
@@ -392,6 +416,7 @@ def run_wrapper_pipeline(
         elif bin_wh:
             # Build a minimal clean stub-only reference file so pre-existing syntax quirks
             # elsewhere in a large wrapped*_private.h cannot block solving our target symbols.
+            # Note: wrapperhelper ignores the first 3 lines of the request file.
             ref_in = out_path / "wh_requests.h"
             ref_out = out_path / "wh_solved.h"
             stub_lines = [
@@ -408,17 +433,34 @@ def run_wrapper_pipeline(
                     stub_lines.append(stub)
             ref_in.write_text("\n".join(stub_lines) + "\n", encoding="utf-8")
 
-            wh_cmd = [str(bin_wh)]
-            if bits == 32 or triage_json.get("log", {}).get("is_32bit"):
-                wh_cmd.append("-32")
-            wh_cmd.extend([str(sup_path), str(ref_in), str(ref_out)])
-            wh_proc = subprocess.run(
-                wh_cmd,
-                cwd=str(bin_wh.parent.parent),
-                capture_output=True,
-                text=True,
-            )
+            def _invoke_wh(header_path: Path) -> subprocess.CompletedProcess[str]:
+                if ref_out.exists():
+                    ref_out.unlink()
+                wh_cmd = [str(bin_wh)]
+                if is_32bit:
+                    wh_cmd.append("-32")
+                wh_cmd.extend([str(header_path), str(ref_in), str(ref_out)])
+                return subprocess.run(
+                    wh_cmd,
+                    cwd=str(bin_wh.parent.parent),
+                    capture_output=True,
+                    text=True,
+                )
+
+            wh_proc = _invoke_wh(sup_path)
             wrapperhelper_ran = True
+            # wrapperhelper can exit 0 without writing ref_out if an optional header (e.g. event.h) is missing
+            if (wh_proc.returncode != 0 or not ref_out.exists()) and auto_selected_libc_header:
+                fallback_h = _synthesize_minimal_libc_support_header(out_path)
+                if fallback_h != sup_path:
+                    first_err = (wh_proc.stderr or wh_proc.stdout).strip().splitlines()[:2]
+                    notes.append(
+                        f"Auto-selected {sup_path.name} failed ({' | '.join(first_err)[:140]}); "
+                        "retrying wrapperhelper with minimal stdlib support header."
+                    )
+                    sup_path = fallback_h
+                    wh_proc = _invoke_wh(sup_path)
+
             if wh_proc.returncode == 0 and ref_out.exists():
                 for line in ref_out.read_text(encoding="utf-8", errors="replace").splitlines():
                     lm = _RE_SOLVED_LINE.match(line.strip())
@@ -426,8 +468,14 @@ def run_wrapper_pipeline(
                         solved_by_sym[lm.group("sym")] = line.strip()
             else:
                 notes.append(
-                    f"wrapperhelper exited {wh_proc.returncode}: "
+                    f"wrapperhelper exited {wh_proc.returncode} (output_written={ref_out.exists()}): "
                     + (wh_proc.stderr or wh_proc.stdout).strip()[:200]
+                )
+
+            if target_arch in ("rv64", "la64", "ppc64le"):
+                notes.append(
+                    f"Upstream wrapperhelper solves against aarch64 LP64 (no native {target_arch} target model); "
+                    "human-review va_list, char signedness, and struct/callback ABI details before committing."
                 )
 
     candidates: list[WrapperCandidate] = []
@@ -744,6 +792,7 @@ def run_triage_pipeline(
                 tools_root=tools_root,
                 support_header=support_header,
                 bits=32 if is_box32 else None,
+                target_arch=target_arch,
                 auto_apply=auto_apply,
                 build_dir=build_dir,
                 repro_box64=box64_bin,

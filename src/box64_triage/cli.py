@@ -78,6 +78,7 @@ def _cmd_wrapper_flow(args: argparse.Namespace) -> int:
         tools_root=args.tools_root,
         support_header=args.support_header,
         bits=args.bits,
+        target_arch=args.arch,
         so_search_dirs=args.so_search_dir,
         auto_apply=args.auto_apply,
         build_dir=args.build_dir,
@@ -281,6 +282,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_wrap.add_argument("--tools-root", default=None, help="Directory containing sibling box64-* repos.")
     p_wrap.add_argument("--support-header", default=None, help="Optional C support header for wrapperhelper.")
     p_wrap.add_argument("--bits", type=int, choices=(32, 64), default=None)
+    p_wrap.add_argument("--arch", choices=("arm64", "rv64", "la64", "ppc64le", "x86_64"), default=None)
     p_wrap.add_argument("--so-search-dir", action="append", default=[])
     p_wrap.add_argument("--auto-apply", action="store_true", help="Auto-apply trivial GO/GOW/DATA primitives.")
     p_wrap.add_argument("--build-dir", default="/tmp/box64-build-agent")
