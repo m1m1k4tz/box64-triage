@@ -20,6 +20,13 @@ ARCH_CMAKE_FLAGS: dict[str, list[str]] = {
     "ppc64le": ["-DPPC64LE=1"],
 }
 
+ARCH_CROSS_COMPILERS: dict[str, tuple[str, ...]] = {
+    "arm64": ("aarch64-linux-gnu-gcc-14", "aarch64-linux-gnu-gcc"),
+    "rv64": ("riscv64-linux-gnu-gcc-14", "riscv64-linux-gnu-gcc"),
+    "la64": ("loongarch64-linux-gnu-gcc",),
+    "ppc64le": ("powerpc64le-linux-gnu-gcc",),
+}
+
 
 @dataclass(frozen=True)
 class BuildResult:
@@ -36,6 +43,7 @@ class BuildResult:
     configure_seconds: float
     build_seconds: float
     returncode: int
+    c_compiler: str | None = None
     stderr_tail: str = ""
 
     def to_dict(self) -> dict[str, object]:
@@ -44,6 +52,7 @@ class BuildResult:
             "build_dir": self.build_dir,
             "box64_bin": self.box64_bin,
             "arch": self.arch,
+            "c_compiler": self.c_compiler,
             "used_ninja": self.used_ninja,
             "used_mold": self.used_mold,
             "used_ccache": self.used_ccache,
@@ -69,11 +78,30 @@ def detect_host_arch() -> str:
     return "x86_64"
 
 
+def detect_cross_compiler(
+    target_arch: str,
+    *,
+    host_arch: str | None = None,
+    c_compiler: str | None = None,
+) -> str | None:
+    """Resolve explicit or auto-detected cross-compiler when target_arch != host_arch."""
+    if c_compiler:
+        return c_compiler
+    host = host_arch or detect_host_arch()
+    if target_arch == host:
+        return None
+    for cand in ARCH_CROSS_COMPILERS.get(target_arch, ()):
+        if shutil.which(cand):
+            return cand
+    return None
+
+
 def build_cmake_command(
     box64_repo: str | Path,
     build_dir: str | Path,
     *,
     arch: str | None = None,
+    c_compiler: str | None = None,
     c_flags: str = "-O1 -g1",
     use_ninja: bool = True,
     use_mold: bool = True,
@@ -90,12 +118,16 @@ def build_cmake_command(
     has_ninja = use_ninja and shutil.which("ninja") is not None
     has_mold = use_mold and shutil.which("mold") is not None
     has_ccache = use_ccache and shutil.which("ccache") is not None
+    resolved_cc = detect_cross_compiler(target_arch, c_compiler=c_compiler)
 
     cmd = ["cmake", "-S", str(box64_repo), "-B", str(build_dir)]
     if has_ninja:
         cmd.extend(["-G", "Ninja"])
     cmd.extend(ARCH_CMAKE_FLAGS[target_arch])
+    if resolved_cc:
+        cmd.append(f"-DCMAKE_C_COMPILER={resolved_cc}")
     cmd.append(f"-DCMAKE_C_FLAGS={c_flags}")
+    cmd.append(f"-DCMAKE_C_FLAGS_RELWITHDEBINFO={c_flags}")
 
     if has_ccache:
         cmd.append("-DCMAKE_C_COMPILER_LAUNCHER=ccache")
@@ -117,6 +149,7 @@ def configure_and_build_agent(
     build_dir: str | Path,
     *,
     arch: str | None = None,
+    c_compiler: str | None = None,
     c_flags: str = "-O1 -g1",
     jobs: int | None = None,
     reconfigure: bool = False,
@@ -126,10 +159,12 @@ def configure_and_build_agent(
     repo = Path(box64_repo).resolve()
     bdir = Path(build_dir).resolve()
     target_arch = arch or detect_host_arch()
+    resolved_cc = detect_cross_compiler(target_arch, c_compiler=c_compiler)
     cmd, has_ninja, has_mold, has_ccache = build_cmake_command(
         repo,
         bdir,
         arch=target_arch,
+        c_compiler=resolved_cc,
         c_flags=c_flags,
         extra_cmake_args=extra_cmake_args,
     )
@@ -153,6 +188,7 @@ def configure_and_build_agent(
                 configure_seconds=cfg_sec,
                 build_seconds=0.0,
                 returncode=proc.returncode,
+                c_compiler=resolved_cc,
                 stderr_tail=tail,
             )
 
@@ -175,6 +211,7 @@ def configure_and_build_agent(
         configure_seconds=cfg_sec,
         build_seconds=build_sec,
         returncode=bproc.returncode,
+        c_compiler=resolved_cc,
         stderr_tail=tail,
     )
 
