@@ -198,10 +198,12 @@ Standalone runtime & codegen profiler / A/B benchmark harness supporting two mod
 
 ```bash
 # Micro-kernel A/B codegen benchmark (RV64)
-box64-triage bench --arch rv64 --box64 <A> [--box64-b <B>] --rv64-profile vlen256_zfa --nativeflags 0 [--kernels default|all|<csv>]
+box64-triage bench --arch rv64 --box64 /tmp/box64-build-rv64/box64 --box64-b /path/to/candidate/box64 \
+  --rv64-profile vlen256_zfa --nativeflags 0 --kernels all
 
-# Macro workload profiler (real guest binary)
-box64-triage bench --arch rv64 --box64 <A> [--box64-b <B>] --runs 3 -- <GUEST_CMD> [ARGS...]
+# Macro workload profile (ranked missing-opcode fallbacks, block bytes, median wall time)
+box64-triage bench --arch rv64 --box64 /tmp/box64-build-rv64/box64 --rv64-profile vlen256_zfa \
+  --runs 3 -- /path/to/workload [args...]
 ```
 
 | Flag | Type / Choices | Default | Description |

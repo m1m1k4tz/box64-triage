@@ -139,3 +139,14 @@ box64-triage run \
   --out-dir /tmp/triage-wine \
   -- wine /path/to/game.exe
 ```
+
+### 5. Profile & Benchmark RV64 Codegen and Workloads (`bench`)
+```bash
+# Micro-kernel A/B codegen benchmark (RV64)
+box64-triage bench --arch rv64 --box64 /tmp/box64-build-rv64/box64 --box64-b /path/to/candidate/box64 \
+  --rv64-profile vlen256_zfa --nativeflags 0 --kernels all
+
+# Macro workload profile (ranked missing-opcode fallbacks, block bytes, median wall time)
+box64-triage bench --arch rv64 --box64 /tmp/box64-build-rv64/box64 --rv64-profile vlen256_zfa \
+  --runs 3 -- /path/to/workload [args...]
+```
