@@ -15,6 +15,7 @@ Supports two complementary modes without modifying upstream Box64:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -387,7 +388,11 @@ def run_micro_bench(
     have_b_totals = False
 
     suite_t0 = time.perf_counter()
-    for kernel in kernels:
+    effective_jobs = max(1, int(jobs)) if jobs is not None else 1
+    kernel_workers = min(effective_jobs, len(kernels)) if len(kernels) > 1 else 1
+    oracle_jobs = max(1, effective_jobs // kernel_workers) if jobs is not None else None
+
+    def _run_one(kernel: MicroKernelSpec) -> tuple[MicroKernelSpec, int, dict[str, object], float]:
         kt0 = time.perf_counter()
         rc, payload = run_ab_pipeline(
             arch=arch,
@@ -404,12 +409,19 @@ def run_micro_bench(
             compare_native=compare_native and not kernel.m32,
             ignore_mxcsr_flags=ignore_mxcsr_flags and not kernel.m32,
             scratch_reg=kernel.scratch_reg,
-            jobs=jobs,
+            jobs=oracle_jobs,
             tools_root=tools_root,
             timeout=timeout,
         )
-        elapsed = round(time.perf_counter() - kt0, 3)
+        return kernel, rc, payload, round(time.perf_counter() - kt0, 3)
 
+    if kernel_workers > 1:
+        with ThreadPoolExecutor(max_workers=kernel_workers) as pool:
+            completed = list(pool.map(_run_one, kernels))
+    else:
+        completed = [_run_one(k) for k in kernels]
+
+    for kernel, rc, payload, elapsed in completed:
         status = str(payload.get("status", "error"))
         if status == "pass" and rc == 0:
             passed += 1
@@ -543,30 +555,30 @@ def _profile_single_macro_binary(
         # Stream line-by-line so large macro workloads with BOX64_DYNAREC_DUMP=1 use O(1) RAM.
         missing_lines: list[str] = []
         emitting_lines: list[str] = []
-        pproc = subprocess.Popen(
+        with subprocess.Popen(
             cmd,
             env=prof_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             errors="replace",
-        )
-        deadline = time.monotonic() + timeout
-        try:
-            assert pproc.stdout is not None
-            for raw_line in pproc.stdout:
-                if "Emitting " in raw_line:
-                    emitting_lines.append(raw_line)
-                elif "Dynarec stopped because of" in raw_line:
-                    missing_lines.append(raw_line)
-                if time.monotonic() > deadline:
-                    pproc.kill()
-                    raise subprocess.TimeoutExpired(cmd, timeout)
-            profile_rc = pproc.wait(timeout=max(0.1, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            pproc.kill()
-            pproc.wait()
-            raise
+        ) as pproc:
+            deadline = time.monotonic() + timeout
+            try:
+                assert pproc.stdout is not None
+                for raw_line in pproc.stdout:
+                    if "Emitting " in raw_line:
+                        emitting_lines.append(raw_line)
+                    elif "Dynarec stopped because of" in raw_line:
+                        missing_lines.append(raw_line)
+                    if time.monotonic() > deadline:
+                        pproc.kill()
+                        raise subprocess.TimeoutExpired(cmd, timeout)
+                profile_rc = pproc.wait(timeout=max(0.1, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                pproc.kill()
+                pproc.wait()
+                raise
         missing_opcodes = parse_dynarec_missing_opcodes("\n".join(missing_lines), top_n=top_missing)
         block_stats = parse_dynarec_block_stats("\n".join(emitting_lines))
 
@@ -990,3 +1002,186 @@ def render_bench_markdown(report: dict[str, object]) -> str:
 
     lines.append("")
     return "\n".join(lines)
+
+
+def compare_bench_reports(
+    base_report: dict[str, object],
+    cand_report: dict[str, object],
+    *,
+    base_label: str = "baseline",
+    cand_label: str = "candidate",
+) -> dict[str, object]:
+    """Compare two saved box64-triage bench JSON reports (micro or macro)."""
+    mode_a = base_report.get("mode")
+    mode_b = cand_report.get("mode")
+    if mode_a != mode_b or mode_a not in ("bench_micro", "bench_macro"):
+        raise ValueError(
+            f"Cannot compare incompatible bench report modes: {mode_a!r} vs {mode_b!r}"
+        )
+
+    if mode_a == "bench_micro":
+        base_rows = {
+            str(r["kernel"]): r
+            for r in (base_report.get("kernels") or [])
+            if isinstance(r, dict) and "kernel" in r
+        }
+        cand_rows = {
+            str(r["kernel"]): r
+            for r in (cand_report.get("kernels") or [])
+            if isinstance(r, dict) and "kernel" in r
+        }
+        ordered_names = list(base_rows.keys()) + [
+            k for k in cand_rows.keys() if k not in base_rows
+        ]
+        metric_keys = (
+            "host_inst_count",
+            "vsetvli_count",
+            "rvv_inst_count",
+            "branch_count",
+            "fence_count",
+            "snippet_native_bytes",
+        )
+        totals_a = {k: 0 for k in metric_keys}
+        totals_b = {k: 0 for k in metric_keys}
+        rows_out: list[dict[str, object]] = []
+        regressions = 0
+        fixes = 0
+        passed = 0
+
+        for name in ordered_names:
+            ra = base_rows.get(name)
+            rb = cand_rows.get(name)
+            st_a = str(ra.get("status", "missing")) if ra else "missing"
+            st_b = str(rb.get("status", "missing")) if rb else "missing"
+            if st_a == "pass" and st_b != "pass":
+                regressions += 1
+                verdict = "regressed"
+            elif st_a != "pass" and st_b == "pass":
+                fixes += 1
+                verdict = "improved"
+            elif st_a == "pass" and st_b == "pass":
+                verdict = "both_pass"
+            else:
+                verdict = "both_fail"
+            if st_b == "pass":
+                passed += 1
+
+            ma = (ra.get("a_codegen_metrics") if ra else None) or {}
+            mb = (rb.get("a_codegen_metrics") if rb else None) or {}
+            assert isinstance(ma, dict) and isinstance(mb, dict)
+            deltas: dict[str, int] = {}
+            for mk in metric_keys:
+                va = ma.get(mk)
+                vb = mb.get(mk)
+                if isinstance(va, int):
+                    totals_a[mk] += va
+                if isinstance(vb, int):
+                    totals_b[mk] += vb
+                if isinstance(va, int) and isinstance(vb, int):
+                    deltas[mk] = vb - va
+
+            a_insts = ra.get("a_host_inst_count") if ra else None
+            b_insts = rb.get("a_host_inst_count") if rb else None
+            inst_delta = (
+                int(b_insts) - int(a_insts)
+                if isinstance(a_insts, int) and isinstance(b_insts, int)
+                else None
+            )
+            rows_out.append(
+                {
+                    "kernel": name,
+                    "category": (rb or ra or {}).get("category"),
+                    "status_a": st_a,
+                    "status_b": st_b,
+                    "status": st_b,
+                    "ab_verdict": verdict,
+                    "a_host_inst_count": a_insts,
+                    "b_host_inst_count": b_insts,
+                    "emitted_inst_delta": inst_delta,
+                    "a_codegen_metrics": ma or None,
+                    "b_codegen_metrics": mb or None,
+                    "codegen_deltas": deltas,
+                }
+            )
+
+        overall_ok = regressions == 0 and all(r["status_b"] == "pass" for r in rows_out)
+        return {
+            "mode": "bench_micro",
+            "compared_from_json": True,
+            "status": "pass" if overall_ok else "fail",
+            "arch": cand_report.get("arch") or base_report.get("arch"),
+            "box64_a": f"{base_label} ({base_report.get('box64_a')})",
+            "box64_b": f"{cand_label} ({cand_report.get('box64_a')})",
+            "rv64_profile": cand_report.get("rv64_profile") or base_report.get("rv64_profile"),
+            "summary": {
+                "total_kernels": len(rows_out),
+                "passed": passed,
+                "regressions": regressions,
+                "fixes": fixes,
+                "elapsed_sec": 0.0,
+                "a_totals": totals_a,
+                "b_totals": totals_b,
+                "delta_totals": {k: totals_b[k] - totals_a[k] for k in metric_keys},
+            },
+            "kernels": rows_out,
+        }
+
+    # Macro comparison
+    prof_a = base_report.get("box64_a")
+    prof_b = cand_report.get("box64_a")
+    if not isinstance(prof_a, dict) or not isinstance(prof_b, dict):
+        raise ValueError("Macro bench JSON reports must contain 'box64_a' objects.")
+
+    a_med = (prof_a.get("wall_seconds") or {}).get("median")  # type: ignore[union-attr]
+    b_med = (prof_b.get("wall_seconds") or {}).get("median")  # type: ignore[union-attr]
+    speedup = round(a_med / b_med, 4) if a_med and b_med and b_med > 0 else None
+    wall_delta_pct = round(((b_med - a_med) / a_med) * 100.0, 2) if a_med and b_med else None
+
+    a_miss = prof_a.get("missing_opcodes")
+    b_miss = prof_b.get("missing_opcodes")
+    missing_delta = (
+        int(b_miss["total_stops"]) - int(a_miss["total_stops"])  # type: ignore[index]
+        if isinstance(a_miss, dict) and isinstance(b_miss, dict)
+        else None
+    )
+    a_blk = prof_a.get("block_stats")
+    b_blk = prof_b.get("block_stats")
+    blocks_delta = (
+        int(b_blk["block_count"]) - int(a_blk["block_count"])  # type: ignore[index]
+        if isinstance(a_blk, dict) and isinstance(b_blk, dict)
+        else None
+    )
+    native_bytes_delta = (
+        int(b_blk["native_bytes"]) - int(a_blk["native_bytes"])  # type: ignore[index]
+        if isinstance(a_blk, dict) and isinstance(b_blk, dict)
+        else None
+    )
+    table64_delta = (
+        int(b_blk["table64_bytes"]) - int(a_blk["table64_bytes"])  # type: ignore[index]
+        if isinstance(a_blk, dict) and isinstance(b_blk, dict)
+        else None
+    )
+    a_qi = prof_a.get("qemu_total_insns")
+    b_qi = prof_b.get("qemu_total_insns")
+    qemu_insns_delta = (
+        int(b_qi) - int(a_qi) if isinstance(a_qi, int) and isinstance(b_qi, int) else None
+    )
+    overall_pass = prof_a.get("status") == "pass" and prof_b.get("status") == "pass"
+    return {
+        "mode": "bench_macro",
+        "compared_from_json": True,
+        "status": "pass" if overall_pass else "fail",
+        "arch": cand_report.get("arch") or base_report.get("arch"),
+        "target_cmd": cand_report.get("target_cmd") or base_report.get("target_cmd"),
+        "box64_a": prof_a,
+        "box64_b": prof_b,
+        "comparison": {
+            "wall_speedup": speedup,
+            "wall_delta_pct": wall_delta_pct,
+            "missing_opcode_delta": missing_delta,
+            "blocks_delta": blocks_delta,
+            "native_bytes_delta": native_bytes_delta,
+            "table64_bytes_delta": table64_delta,
+            "qemu_insns_delta": qemu_insns_delta,
+        },
+    }
