@@ -73,6 +73,15 @@ class ClassifierAndBuilderTests(unittest.TestCase):
         self.assertIn("-DNOALIGN=1", cmd)
         self.assertIn("-DCMAKE_C_FLAGS=-O1 -g1", cmd)
 
+        rv_cmd, _n, _m, _c = build_cmake_command(
+            "/tmp/box64",
+            "/tmp/build_rv64",
+            arch="rv64",
+            c_compiler="riscv64-linux-gnu-gcc-14",
+        )
+        self.assertIn("-DRV64=1", rv_cmd)
+        self.assertIn("-DCMAKE_C_COMPILER=riscv64-linux-gnu-gcc-14", rv_cmd)
+
         script = generate_warm_wine_script("/tmp/clean_wine", "/tmp/work_wine", mode="auto")
         self.assertIn("fuse-overlayfs", script)
         self.assertIn("wineserver -p300", script)
