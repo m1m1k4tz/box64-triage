@@ -134,6 +134,19 @@ box64-triage --help
 - **Isolate RV64 `NATIVEFLAGS` / `#3527` failures**: Route B bisection automatically inserts `NATIVEFLAGS=0` on RV64/LA64/PPC64LE, and `box64-triage ab --cosim-3527` distinguishes `env.c` forcing `nativeflags=0` under `BOX64_DYNAREC_TEST` from real `SPILL_NF_REGISTERS` divergence.
 - **Pre-screen board-specific extension bugs**: Run `box64-triage rv64-profiles` to see which extensions your local QEMU supports (`Zba`/`Zbb`/`Zbc`/`Zbs`, `Zfa`, `Zicond`, `Zvkned`, `Zacas`) before filing or reviewing hardware-dependent issues.
 
+## Documentation
+
+Detailed guides covering internals, CLI schemas, heuristics, Box32, RV64 cross-builds, and troubleshooting live in [`docs/`](docs/):
+
+| Guide | Contents |
+| :--- | :--- |
+| [Architecture & Design](docs/ARCHITECTURE.md) | Module map, unified RCA state machine (Routes A–D + `passed`), companion tool discovery, output tree, 4k-token budget, and Python API. |
+| [CLI & JSON Schema Reference](docs/CLI_REFERENCE.md) | Every subcommand (`build`, `wine-env`, `run`, `wrapper-flow`, `rv64-profiles`, `ab`), all flags/defaults/exit codes, CMake matrix, and `rca_report.json` schema. |
+| [Classification & Bisection](docs/CLASSIFICATION_AND_BISECTION.md) | Step 1 log regexes and signal priority, x86/VEX prefix-opcode decoder, Step 2 flag-sweep matrices, early-stop rule, and subsystem inference. |
+| [Wrapper Pipeline & Box32 Guide](docs/WRAPPER_AND_BOX32_GUIDE.md) | Phase 3 `box64-wrapper-diff` + `/tmp/` `wrapperhelper` flow, minimal `libc` fallback, trivial vs. complex rules, `--auto-apply`, `src/wrapped32/`, and `ab --box32-preset`. |
+| [RV64 & Cross-Arch Workflows](docs/RV64_AND_CROSS_ARCH.md) | Cross-compiler & QEMU auto-wrapping (`e_machine`), RV64 CPU profiles (`run` vs. `ab`), `#3527` (`SPILL_NF_REGISTERS`) workflows, and maintainer recipes. |
+| [Testing & Troubleshooting](docs/TESTING_AND_TROUBLESHOOTING.md) | 23-test inventory, environment gates, and common operational fixes. |
+
 ## Running Tests
 
 ```bash
