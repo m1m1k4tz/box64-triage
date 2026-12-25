@@ -2,7 +2,7 @@
 
 ## Test Suite Overview
 
-`box64-triage` ships with 23 unit and live end-to-end tests using Python's standard `unittest` framework (zero external test dependencies).
+`box64-triage` ships with 29 unit and live end-to-end tests using Python's standard `unittest` framework (zero external test dependencies).
 
 ### Running Tests
 
@@ -15,7 +15,7 @@ BOX64_REPO=/path/to/box64 \
 BOX64_BIN=/tmp/box64-build-agent/box64 \
   PYTHONPATH=src python3 -m unittest discover -s tests -v
 
-# 3. Full suite including live RV64 A/B, #3527 cosim, and incremental ccache rebuild E2E
+# 3. Full suite including live RV64 A/B, bench, #3527 cosim, and incremental ccache rebuild E2E
 BOX64_REPO=/path/to/box64 \
 BOX64_BIN=/tmp/box64-build-agent/box64 \
 BOX64_RV64_BIN=/tmp/box64-build-rv64/box64 \
@@ -34,6 +34,8 @@ BOX64_RV64_BIN=/tmp/box64-build-rv64/box64 \
 | `tests/test_box32_triage.py` | `TestBox32BuildProfile` | `build --box32` / `--box32-binfmt` flags, `*_box32` default dir isolation, `ppc64le` Box32 warning | Always runs |
 | `tests/test_box32_triage.py` | `TestBox32GuestDetectionAndBisect` | `inspect_guest_elf` (`ELFCLASS32`/`EM_386`), `check_box64_box32_support`, `ALIGNED_ATOMICS=1` bisection, 32-bit EIP + `MAP_32BIT` Route D classification, `x86lib` auto-injection | Always runs |
 | `tests/test_box32_triage.py` | `TestBox32WrapperRoutingAndAbForwarding` | `resolve_box32_private_header` (`src/wrapped32/`), Box32 complex-signature detection, `ab --m32` & `--box32-preset` forwarding, minimal `libc` header fallback & RV64 ABI review note | Always runs |
+| `tests/test_bench.py` | `TestBenchParsersAndUnit` | Micro-kernel selection, `BOX64_DYNAREC_MISSING=1` + `Emitting ...` block stats parsers, QEMU `libinsn.so` / `perf stat -x,` parsers, synthetic macro A/B bench + Markdown renderer, CLI flag parsing | Always runs |
+| `tests/test_bench.py` | `TestLiveRv64Bench` | Live RV64 micro-kernel A/B suite (including `box32_x87_stack`) and live RV64 macro workload profiling | Requires `BOX64_RV64_BIN` + `qemu-riscv64` |
 
 ---
 

@@ -183,8 +183,49 @@ box64-triage ab (--asm <ASM> | --hex <HEX> | --box32-preset <PRESET>) [OPTIONS]
 | `--compare-native` | flag | `False` | Compares Box64 final register/memory state against native x86_64 silicon. |
 | `--ignore-mxcsr-flags` | flag | `False` | Masks sticky MXCSR exception bits (0–5) during `--compare-native`. |
 | `--scratch-reg` | `STR` | None | Points a GPR at the center of a 4 KB writable scratch buffer. |
+| `-j`, `--jobs` | `INT` | Oracle default (`min(4, cpu_count)`) | Parallel worker threads forwarded to `box64-dynarec-oracle --jobs`. |
 | `--timeout` | `FLOAT` | `120.0` | Overall oracle subprocess timeout in seconds. |
 | `--compact` | flag | `False` | Emits single-line compact JSON instead of indented JSON. |
+
+---
+
+## Subcommand: `bench`
+
+Standalone runtime & codegen profiler / A/B benchmark harness supporting two modes:
+
+1. **Micro-kernel codegen & A/B suite** (no `-- <cmd>`): runs curated x86_64 and Box32 kernels (`alu_flags_loop`, `sse_fma_vec`, `avx2_shuffle_perm`, `fp_rounding_zfa`, `bitmanip_cond`, `lock_atomic_cas`, `rep_string_ops`, `call_ret_chain`, `box32_x87_stack`) through `box64-dynarec-oracle`, gating on correctness (`status == "pass"`) and reporting host instruction counts, `vsetvli`/RVV/branch/fence/memory op counts, native bytes, and A/B `codegen_deltas`.
+2. **Macro workload profiler** (`-- <cmd...>`): runs a real guest binary under Box64 A (and optional Box64 B), executes a streaming `BOX64_DYNAREC_MISSING=1` + `BOX64_DYNAREC_DUMP=1` profiling pass to capture ranked interpreter-fallback opcodes and emitted JIT block statistics (`block_count`, `native_bytes`, `x86_bytes`, `expansion_ratio`, `table64_bytes`, `callrets_bytes`), optionally counts QEMU TCG instructions (`libinsn.so`) or bare-metal `perf stat` counters, and records median/min/max wall-clock timings across `--runs N`.
+
+```bash
+# Micro-kernel A/B codegen benchmark (RV64)
+box64-triage bench --arch rv64 --box64 <A> [--box64-b <B>] --rv64-profile vlen256_zfa --nativeflags 0 [--kernels default|all|<csv>]
+
+# Macro workload profiler (real guest binary)
+box64-triage bench --arch rv64 --box64 <A> [--box64-b <B>] --runs 3 -- <GUEST_CMD> [ARGS...]
+```
+
+| Flag | Type / Choices | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--list-kernels` | flag | `False` | List all built-in micro-kernels and exit. |
+| `--kernels` | `STR` | `default` | Micro-kernel selection (`default`, `all`, or comma-separated kernel names). |
+| `--box32` | flag | `False` | Include Box32 32-bit micro-kernels (`box32_x87_stack`) when using `--kernels default`. |
+| `--arch` | `rv64`, `arm64`, `la64`, `ppc64le`, `x86_64` | `rv64` | Target Box64 architecture. |
+| `--box64` | `PATH` | `<build-dir>/box64` or `"box64"` | Primary Box64 binary (A). |
+| `--box64-b` | `PATH` | None | Candidate Box64 binary (B) for side-by-side A/B comparison. |
+| `--build-dir` | `PATH` | `/tmp/box64-build-rv64` | Fallback build directory for `--box64`. |
+| `--box64-repo` | `PATH` | `$BOX64_REPO` | Optional Box64 checkout (auto-sets `BOX64_LD_LIBRARY_PATH=<repo>/x86lib` for Box32 macro guests). |
+| `--tools-root` | `PATH` | Sibling dir | Directory containing sibling `box64-*` repos. |
+| `--qemu` / `--qemu-cpu` / `--rv64-profile` / `--rv64-profiles` / `--sysroot` / `--no-qemu` | various | Auto-detected | Cross-arch QEMU wrapping and RV64 extension profile controls. |
+| `--qemu-plugin` | `PATH` | Auto-detect `libinsn.so` | Optional QEMU TCG instruction-counting plugin (`-plugin <so> -d plugin`). |
+| `--perf` | flag | `False` | Wrap timed macro runs with `perf stat -x,` (bare-metal Linux hosts with `perf` installed). |
+| `--runs` / `--warmup` | `INT` | `3` / `1` | Number of measured timed macro runs and untimed warmup runs per binary. |
+| `--no-profile-pass` | flag | `False` | Skip the `BOX64_DYNAREC_MISSING=1` + `BOX64_DYNAREC_DUMP=1` profiling pass on macro runs. |
+| `--nativeflags` / `--no-dynarec-test` / `--no-compare-native` / `--strict-mxcsr-flags` | various | `None` / `False` | Micro-kernel oracle verification flags. |
+| `-j`, `--jobs` | `INT` | Oracle default | Parallel worker threads forwarded to `box64-dynarec-oracle --jobs`. |
+| `--env` | `KEY=VAL` (repeatable) | `[]` | Extra environment overrides for macro runs. |
+| `--format` | `markdown`, `json` | `markdown` | Stdout report format (`--compact` emits single-line JSON). |
+| `-o`, `--out` | `PATH` | None | Optional path to save the structured JSON report while printing Markdown to stdout. |
+| `-- <cmd...>` | positional (`REMAINDER`) | None | Switches `bench` from micro-kernel mode into macro workload profiling mode. |
 
 ---
 

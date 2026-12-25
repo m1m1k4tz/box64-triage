@@ -99,6 +99,22 @@ Zero third-party Python dependencies (Python 3.10+ stdlib only) and **read-only 
   --arch rv64 \
   --box64 /tmp/box64-build-rv64_box32/box64 \
   --box32-preset x87_fpu
+
+# 13. Run micro-kernel codegen & A/B benchmarks (gating correctness + RVV/branch/fence/byte deltas)
+./scripts/box64_triage.py bench \
+  --arch rv64 \
+  --box64 /tmp/box64-build-rv64/box64 \
+  --box64-b /tmp/box64-build-rv64-opt/box64 \
+  --rv64-profile vlen256_zfa \
+  --nativeflags 0
+
+# 14. Profile a real guest binary (missing-opcode hotspots, emitted block stats, median wall time)
+./scripts/box64_triage.py bench \
+  --arch rv64 \
+  --box64 /tmp/box64-build-rv64/box64 \
+  --rv64-profile vlen256_zfa \
+  --runs 3 \
+  -- /path/to/benchmark_app --iters 1000
 ```
 
 Or install as a CLI command:
@@ -141,11 +157,11 @@ Detailed guides covering internals, CLI schemas, heuristics, Box32, RV64 cross-b
 | Guide | Contents |
 | :--- | :--- |
 | [Architecture & Design](docs/ARCHITECTURE.md) | Module map, unified RCA state machine (Routes A–D + `passed`), companion tool discovery, output tree, 4k-token budget, and Python API. |
-| [CLI & JSON Schema Reference](docs/CLI_REFERENCE.md) | Every subcommand (`build`, `wine-env`, `run`, `wrapper-flow`, `rv64-profiles`, `ab`), all flags/defaults/exit codes, CMake matrix, and `rca_report.json` schema. |
+| [CLI & JSON Schema Reference](docs/CLI_REFERENCE.md) | Every subcommand (`build`, `wine-env`, `run`, `wrapper-flow`, `rv64-profiles`, `ab`, `bench`), all flags/defaults/exit codes, CMake matrix, and `rca_report.json` schema. |
 | [Classification & Bisection](docs/CLASSIFICATION_AND_BISECTION.md) | Step 1 log regexes and signal priority, x86/VEX prefix-opcode decoder, Step 2 flag-sweep matrices, early-stop rule, and subsystem inference. |
 | [Wrapper Pipeline & Box32 Guide](docs/WRAPPER_AND_BOX32_GUIDE.md) | Phase 3 `box64-wrapper-diff` + `/tmp/` `wrapperhelper` flow, minimal `libc` fallback, trivial vs. complex rules, `--auto-apply`, `src/wrapped32/`, and `ab --box32-preset`. |
 | [RV64 & Cross-Arch Workflows](docs/RV64_AND_CROSS_ARCH.md) | Cross-compiler & QEMU auto-wrapping (`e_machine`), RV64 CPU profiles (`run` vs. `ab`), `#3527` (`SPILL_NF_REGISTERS`) workflows, and maintainer recipes. |
-| [Testing & Troubleshooting](docs/TESTING_AND_TROUBLESHOOTING.md) | 23-test inventory, environment gates, and common operational fixes. |
+| [Testing & Troubleshooting](docs/TESTING_AND_TROUBLESHOOTING.md) | 29-test inventory (including live RV64 `bench` & `ab` E2E), environment gates, and common operational fixes. |
 
 ## Running Tests
 

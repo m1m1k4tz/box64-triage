@@ -19,7 +19,8 @@ box64-triage/
 │   └── box64_triage.py        # Direct standalone CLI wrapper (inserts src/ on sys.path)
 ├── src/box64_triage/
 │   ├── __init__.py            # Public Python API re-exports
-│   ├── cli.py                 # argparse subcommands: build, wine-env, wrapper-flow, run, rv64-profiles, ab
+│   ├── cli.py                 # argparse subcommands: build, wine-env, wrapper-flow, run, rv64-profiles, ab, bench
+│   ├── bench.py               # Runtime & codegen profiler: curated micro-kernels + macro workload profiling (DYNAREC_MISSING/DUMP, QEMU plugin, perf)
 │   ├── builder.py             # Phase 1: Ninja + mold + ccache (-O1 -g1) CMake builder, Box32 profile, CoW Wine script
 │   ├── qemu.py                # Cross-arch toolchain metadata, ELF e_machine/EI_CLASS inspection, RV64 CPU profiles, QEMU prefix resolver
 │   ├── classifier.py          # Phase 2 Step 1: Baseline execution (BOX64_LOG=1, BOX64_SHOWSEGV=1), regex crash classifier, x86 prefix/opcode decoder
@@ -29,7 +30,8 @@ box64-triage/
 └── tests/
     ├── test_triage.py         # Unit + synthetic routing + live Box64 / RV64 E2E tests
     ├── test_qemu_and_bisect.py# RV64 profiles, ELF e_machine, and NATIVEFLAGS bisection tests
-    └── test_box32_triage.py   # Box32 build, ELFCLASS32 detection, mmap32, wrapped32, and ab --m32 tests
+    ├── test_box32_triage.py   # Box32 build, ELFCLASS32 detection, mmap32, wrapped32, and ab --m32 tests
+    └── test_bench.py          # Unit + live RV64 micro-kernel & macro workload profiler tests
 ```
 
 ### Module Responsibilities
@@ -41,8 +43,9 @@ box64-triage/
 | `classifier.py` | Phase 2 Step 1 | Executes baseline reproducer with `BOX64_LOG=1`, `BOX64_SHOWSEGV=1`, `BOX64_NOBANNER=1`, writes full stdout/stderr logs to disk, classifies stderr into `signal_kind`, extracts RIP/EIP/registers/opcodes/missing symbols/dlopen/Box32 mmap errors, and decodes x86/VEX bytes via `decode_x86_prefix_and_opcode`. |
 | `bisector.py` | Phase 2 Step 2 | Builds architecture- and Box32-aware flag sweep (`DYNAREC=0`, `STRONGMEM=2`, optional `ALIGNED_ATOMICS=1`, `SAFEFLAGS=2`, optional `NATIVEFLAGS=0`, `BIGBLOCK=0`), short-circuits if `DYNAREC=0` fails, and infers `likely_subsystem`. |
 | `router.py` | Phase 2 Step 3 & Phase 3 | Orchestrates `run_triage_pipeline()`, `run_wrapper_pipeline()`, `run_dynarec_pipeline()`, and `run_ab_pipeline()`, discovers sibling tools (`discover_tool`), builds `/tmp/` copies of `wrapperhelper`, classifies trivial vs. complex wrappers, and handles opt-in `--auto-apply`. |
+| `bench.py` | Runtime & Codegen Profiling | Runs curated x86_64/Box32 micro-kernel codegen & A/B benchmarks (`run_micro_bench`) and macro guest profiling (`run_macro_bench`) with streaming `BOX64_DYNAREC_MISSING=1`/`BOX64_DYNAREC_DUMP=1` parsers, optional QEMU `libinsn.so` / `perf stat`, and Markdown/JSON reporting. |
 | `report.py` | Phase 2 Step 4 | Formats a `TriageBundle` into `rca_report.md` (strictly capped at `MAX_REPORT_CHARS = 14000` chars) and `rca_report.json`. |
-| `cli.py` | Interface | Exposes `box64-triage` console script (`build`, `wine-env`, `wrapper-flow`, `run`, `rv64-profiles`, `ab`) with normalized exit codes (`0`, `1`, `2`). |
+| `cli.py` | Interface | Exposes `box64-triage` console script (`build`, `wine-env`, `wrapper-flow`, `run`, `rv64-profiles`, `ab`, `bench`) with normalized exit codes (`0`, `1`, `2`). |
 
 ---
 
