@@ -16,6 +16,7 @@ from .bench import (
     run_macro_bench,
     run_micro_bench,
 )
+from .box32_suite import BOX32_PROBES, run_box32_regression_suite
 from .builder import configure_and_build_agent, default_build_dir, generate_warm_wine_script
 from .pr_test import DEFAULT_UPSTREAM_URL, render_pr_test_markdown, run_pr_regression_test
 from .qemu import probe_all_rv64_profiles
@@ -172,6 +173,48 @@ def _cmd_rv64_profiles(args: argparse.Namespace) -> int:
             status = "OK" if row["supported"] else f"UNSUPPORTED ({row['error']})"
             sys.stdout.write(f"{row['name']:14s} [{status}] {row['cpu_spec']}\n")
     return 0
+
+
+def _cmd_box32_test(args: argparse.Namespace) -> int:
+    box64_bin = args.box64
+    if not box64_bin:
+        cand = Path(args.build_dir) / "box64"
+        box64_bin = str(cand) if cand.is_file() else "box64"
+    cases = [c.strip() for c in args.cases.split(",") if c.strip()] if args.cases else None
+    rc, payload = run_box32_regression_suite(
+        box64_bin,
+        box64_b=args.box64_b,
+        cases=cases,
+        box64_repo=args.box64_repo,
+        target_arch=args.arch,
+        qemu_bin=args.qemu,
+        qemu_cpu=args.qemu_cpu,
+        rv64_profile=args.rv64_profile,
+        sysroot=args.sysroot,
+        no_qemu=args.no_qemu,
+        timeout=args.timeout,
+    )
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    if args.format == "json":
+        sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+    else:
+        sys.stdout.write(
+            f"Box32 regression suite ({payload['arch']}): "
+            f"{payload['passed']}/{payload['total']} passed (status={payload['status']})\n"
+        )
+        for c in payload.get("cases", []):
+            verdict = f" [A/B: {c['ab_verdict']}]" if "ab_verdict" in c else ""
+            sys.stdout.write(
+                f"  [{c['status'].upper():13s}] {c['name']}{verdict} (rc={c['returncode']}, {c['duration_seconds']}s)\n"
+            )
+            if c["status"] != "pass" and c.get("stderr"):
+                sys.stdout.write(f"                  {c['stderr'].splitlines()[0][:140]}\n")
+            if "b" in c and c["b"]["status"] != "pass" and c["b"].get("stderr"):
+                sys.stdout.write(f"                  [B] {c['b']['stderr'].splitlines()[0][:140]}\n")
+    return rc
 
 
 def _cmd_ab(args: argparse.Namespace) -> int:
@@ -644,6 +687,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr.add_argument("--compact", action="store_true")
     p_pr.add_argument("-o", "--out", default=None, help="Optional path to write full JSON report.")
     p_pr.set_defaults(func=_cmd_pr_test)
+
+    # box32-test (reusable Box32 i386 runtime regression suite)
+    p_b32 = sub.add_parser(
+        "box32-test",
+        help="Compile and run reusable Box32 (i386) runtime regression probes (mmap32, time64, float128/strtold), with optional A/B comparison.",
+    )
+    p_b32.add_argument("--box64", default=None, help="Primary Box64 binary (A).")
+    p_b32.add_argument("--box64-b", default=None, help="Optional candidate Box64 binary (B) for A/B comparison.")
+    p_b32.add_argument("--build-dir", default="/tmp/box64-build-agent_box32", help="Fallback build dir for --box64.")
+    p_b32.add_argument(
+        "--box64-repo",
+        default=os.environ.get("BOX64_REPO"),
+        help="Box64 repo path for auto x86lib BOX64_LD_LIBRARY_PATH (default: $BOX64_REPO).",
+    )
+    p_b32.add_argument("--arch", default="x86_64", choices=("x86_64", "rv64", "arm64", "la64", "ppc64le"))
+    p_b32.add_argument(
+        "--cases",
+        default=None,
+        help=f"Comma-separated probe names (default: all -> {','.join(BOX32_PROBES.keys())}).",
+    )
+    p_b32.add_argument("--qemu", default=None, help="Explicit QEMU user-mode binary.")
+    p_b32.add_argument("--qemu-cpu", default=None, help="Explicit QEMU -cpu string.")
+    p_b32.add_argument("--rv64-profile", default=None, help="Named RV64 QEMU profile.")
+    p_b32.add_argument("--sysroot", default=None, help="Target sysroot for QEMU -L.")
+    p_b32.add_argument("--no-qemu", action="store_true", help="Run Box64 natively without QEMU.")
+    p_b32.add_argument("--timeout", type=float, default=30.0)
+    p_b32.add_argument("--format", choices=("text", "json"), default="text")
+    p_b32.add_argument("-o", "--out", default=None, help="Optional path to write full JSON report.")
+    p_b32.set_defaults(func=_cmd_box32_test)
 
     return parser
 

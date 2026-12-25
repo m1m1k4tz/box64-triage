@@ -141,3 +141,22 @@ Given a 64-bit header path under `src/wrapped/`, `resolve_box32_private_header()
 | `flags32` | `add eax, ebx; pushfd; pop ecx` | 32-bit EFLAGS materialization via `pushfd`/`pop` |
 
 All three presets assemble 32-bit `ELFCLASS32` (`EM_386`) test binaries via `box64-dynarec-oracle --m32`, set `BOX32_PERSONA32BITS=1`, and parse `[BOX32] New Instruction x86:` DynaRec dumps automatically.
+
+### 6. Reusable Box32 Runtime Regression Suite (`box32-test`)
+`box64-triage box32-test` compiles and executes self-contained i386 (`-m32`) C probes under Box64 (or cross-arch Box64 via QEMU), auto-injecting `BOX64_LD_LIBRARY_PATH=<box64_repo>/x86lib` and optionally comparing `--box64` (A) vs. `--box64-b` (B):
+
+| Probe | Target Subsystem |
+| :--- | :--- |
+| `mmap32_boundary` | `MAP_32BIT` / `0xc0000000` upper-limit enforcement across hint addresses |
+| `time64_stat_utimens` | 64-bit `time64` `stat`/`utimensat` struct conversion, post-2038 timestamps, and poisoned padding |
+| `time64_mktime_ctime` | Post-2038 `__mktime64` writeback (`tm_mday` overflow normalization) and `__ctime64` |
+| `float128_convert` | `strtof128` / `strfromf128` hidden-`sret` ABI and `endptr` writeback |
+| `strtold_convert` | `strtold` 80-bit `long double` / `HAVE_LD80BITS` wrapper availability and conversion |
+
+```bash
+# Run all Box32 probes against a Box32 build (add --box64-b for A/B verdicts)
+./scripts/box64_triage.py box32-test \
+  --arch x86_64 \
+  --box64 /tmp/box64-build-agent_box32/box64 \
+  --box64-repo /path/to/box64
+```

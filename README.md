@@ -127,6 +127,12 @@ Zero third-party Python dependencies (Python 3.10+ stdlib only) and **read-only 
   --box64-repo /path/to/box64 \
   --box32 \
   --ctest-regex "test0[1-9]"
+
+# 17. Run reusable Box32 (i386) runtime regression probes (mmap32, time64, float128/strtold)
+./scripts/box64_triage.py box32-test \
+  --arch x86_64 \
+  --box64 /tmp/box64-build-agent_box32/box64 \
+  --box64-repo /path/to/box64
 ```
 
 Or install as a CLI command:
@@ -210,6 +216,7 @@ box64-ci-rca extract /tmp/pr_test.json --annotations --fail-on-error
 - **Automatic `ELFCLASS32` (`EM_386`) guest triage**: `run` tags `rca_report.json`/`rca_report.md` with `"guest_arch": "i386"`, `"mode": "box32"`, verifies the Box64 binary includes Box32 support, auto-sets `BOX64_LD_LIBRARY_PATH=<repo>/x86lib` when unset, extracts 32-bit `EIP` / `EAX`–`EDI` registers, routes 32-bit `MAP_32BIT` / `>0xc0000000` exhaustion to `route_d_box32_mmap_exhaustion`, and adds `BOX64_DYNAREC_ALIGNED_ATOMICS=1` to Step 2 bisection.
 - **Box32 wrapper routing (`src/wrapped32/`) & `-32` fallback solving**: `wrapper-flow` passes `--bits 32` for Box32 logs, resolves headers under `src/wrapped32/`, runs `wrapperhelper -32` in `/tmp/` (falling back automatically to a minimal stdlib header if `example-libc.h` fails to parse due to missing optional deps like `event.h`), emits an explicit ABI review note when `--arch rv64`/`la64`/`ppc64le` is passed, and flags 32-to-64 ABI-sensitive signatures (`**`, `long`, `size_t`, `time_t`, structs) as `complex` (`GOM`/`DATAM`) instead of trivial `GO` stubs.
 - **`ab --box32` / `--m32` & `--box32-preset`**: Forwards `--m32` to `box64-dynarec-oracle` and includes built-in presets for `x87_fpu`, `tls_gs`, and `flags32`.
+- **`box32-test` runtime regression suite**: Compiles and executes self-contained i386 C probes (`mmap32_boundary`, `time64_stat_utimens`, `time64_mktime_ctime`, `float128_convert`, `strtold_convert`) under Box64/QEMU with optional `--box64-b` A/B verdicts.
 
 ## Use Cases for Maintainers
 

@@ -362,6 +362,63 @@ class TestBox32WrapperRoutingAndAbForwarding(unittest.TestCase):
             self.assertTrue(any("minimal stdlib support header" in n for n in res.wrapperhelper_notes))
             self.assertTrue(any("aarch64 LP64" in n and "rv64" in n for n in res.wrapperhelper_notes))
 
+    def test_box32_test_cli_and_ab_verdicts(self) -> None:
+        from box64_triage.box32_suite import BOX32_PROBES, Box32CaseResult, run_box32_regression_suite
+
+        parser = build_parser()
+        args = parser.parse_args(
+            [
+                "box32-test",
+                "--arch",
+                "x86_64",
+                "--box64",
+                "/tmp/a",
+                "--box64-b",
+                "/tmp/b",
+                "--cases",
+                "mmap32_boundary,float128_convert",
+                "--format",
+                "json",
+            ]
+        )
+        self.assertEqual(args.command, "box32-test")
+        self.assertEqual(args.box64_b, "/tmp/b")
+        self.assertIn("float128_convert", BOX32_PROBES)
+        self.assertIn("strtold_convert", BOX32_PROBES)
+
+        def _fake_compile(spec, out_dir, **_kw):
+            p = out_dir / spec.name
+            p.write_bytes(b"fake")
+            return p, ""
+
+        def _fake_run(bin_path, spec, box64_bin, **_kw):
+            ok = not (spec.name == "float128_convert" and str(box64_bin) == "/tmp/a")
+            return Box32CaseResult(
+                name=spec.name,
+                description=spec.description,
+                status="pass" if ok else "fail",
+                returncode=0 if ok else -11,
+                duration_seconds=0.01,
+                stdout="PASS" if ok else "",
+                stderr="" if ok else "SIGSEGV",
+            )
+
+        with (
+            mock.patch("box64_triage.box32_suite.compile_box32_probe", side_effect=_fake_compile),
+            mock.patch("box64_triage.box32_suite._run_single_probe", side_effect=_fake_run),
+        ):
+            rc, payload = run_box32_regression_suite(
+                "/tmp/a",
+                box64_b="/tmp/b",
+                cases=["mmap32_boundary", "float128_convert"],
+                target_arch="x86_64",
+                no_qemu=True,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(payload["status"], "pass")
+        self.assertEqual(payload["ab_summary"]["both_pass"], 1)
+        self.assertEqual(payload["ab_summary"]["fixed"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
