@@ -11,7 +11,7 @@ import sys
 
 from .builder import configure_and_build_agent, generate_warm_wine_script
 from .report import render_rca_markdown, write_rca_bundle
-from .router import run_triage_pipeline, run_wrapper_pipeline
+from .router import run_ab_pipeline, run_triage_pipeline, run_wrapper_pipeline
 
 
 def _cmd_build(args: argparse.Namespace) -> int:
@@ -22,6 +22,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
         args.box64_repo,
         args.build_dir,
         arch=args.arch,
+        c_compiler=args.cc,
         c_flags=args.c_flags,
         jobs=args.jobs,
         reconfigure=args.reconfigure,
@@ -30,8 +31,9 @@ def _cmd_build(args: argparse.Namespace) -> int:
     if args.format == "json":
         sys.stdout.write(json.dumps(res.to_dict(), indent=2) + "\n")
     else:
+        cc_info = f", cc={res.c_compiler}" if res.c_compiler else ""
         sys.stdout.write(
-            f"Build dir: {res.build_dir} (arch={res.arch}, "
+            f"Build dir: {res.build_dir} (arch={res.arch}{cc_info}, "
             f"ninja={res.used_ninja}, mold={res.used_mold}, ccache={res.used_ccache})\n"
             f"Configure: {res.configure_seconds:.2f}s | Build: {res.build_seconds:.2f}s | "
             f"Exit: {res.returncode}\n"
@@ -118,6 +120,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         auto_apply=args.auto_apply,
         build_dir=args.build_dir,
         skip_bisect=args.skip_bisect,
+        qemu_cpu=args.qemu_cpu,
+        rv64_profile=args.rv64_profile,
+        nativeflags=args.nativeflags,
     )
     md_path, json_path = write_rca_bundle(bundle, args.out_dir)
 
@@ -131,6 +136,42 @@ def _cmd_run(args: argparse.Namespace) -> int:
         sys.stdout.write(f"\nSaved RCA bundle: {md_path} and {json_path}\n")
 
     return 0 if bundle.route == "passed" else 1
+
+
+def _cmd_ab(args: argparse.Namespace) -> int:
+    box64_bin = args.box64
+    if not box64_bin:
+        cand = Path(args.build_dir) / "box64"
+        box64_bin = str(cand) if cand.is_file() else "box64"
+
+    rc, payload = run_ab_pipeline(
+        arch=args.arch,
+        box64_bin=box64_bin,
+        box64_b=args.box64_b,
+        asm=args.asm,
+        hex_bytes=args.hex_bytes,
+        rv64_profile=args.rv64_profile,
+        rv64_profiles=args.rv64_profiles,
+        qemu_cpu=args.qemu_cpu,
+        nativeflags=args.nativeflags,
+        no_dynarec_test=args.no_dynarec_test,
+        cosim_3527=args.cosim_3527,
+        seed=args.seed,
+        seeds=args.seeds,
+        fp_edges=args.fp_edges,
+        fp_precision=args.fp_precision,
+        rounding_modes=args.rounding_modes,
+        compare_native=args.compare_native,
+        ignore_mxcsr_flags=args.ignore_mxcsr_flags,
+        scratch_reg=args.scratch_reg,
+        tools_root=args.tools_root,
+        timeout=args.timeout,
+    )
+    if args.compact:
+        sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
+    else:
+        sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+    return rc
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -159,6 +200,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Out-of-tree build directory (default: /tmp/box64-build-agent).",
     )
     p_build.add_argument("--arch", choices=("x86_64", "arm64", "rv64", "la64", "ppc64le"), default=None)
+    p_build.add_argument(
+        "--cc",
+        default=None,
+        help="Explicit C compiler (auto-detects cross-compiler such as riscv64-linux-gnu-gcc-14 when cross-building).",
+    )
     p_build.add_argument("--c-flags", default="-O1 -g1", help="CMAKE_C_FLAGS (default: '-O1 -g1').")
     p_build.add_argument("-j", "--jobs", type=int, default=None, help="Parallel ninja jobs.")
     p_build.add_argument("--reconfigure", action="store_true", help="Force re-running CMake configure.")
@@ -218,6 +264,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--out-dir", default="/tmp/box64-triage-out", help="Directory for logs and RCA bundle.")
     p_run.add_argument("--tools-root", default=None, help="Directory containing sibling box64-* repos.")
     p_run.add_argument("--arch", default="arm64", choices=("arm64", "rv64", "la64", "ppc64le", "x86_64"))
+    p_run.add_argument("--qemu-cpu", default=None, help="Optional QEMU -cpu forwarded to box64-dynarec-oracle.")
+    p_run.add_argument("--rv64-profile", default=None, help="Named RV64 QEMU profile forwarded to oracle.")
+    p_run.add_argument("--nativeflags", type=int, choices=(0, 1), default=None, help="BOX64_DYNAREC_NATIVEFLAGS forwarded to oracle.")
     p_run.add_argument("--support-header", default=None, help="Optional C header for Route A wrapperhelper solving.")
     p_run.add_argument("--env", action="append", default=[], help="Extra KEY=VAL env override (repeatable).")
     p_run.add_argument("--timeout", type=float, default=60.0, help="Per-run timeout in seconds.")
@@ -227,6 +276,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--format", choices=("markdown", "json"), default="markdown")
     p_run.add_argument("cmd", nargs=argparse.REMAINDER, help="Failing guest command after '--'.")
     p_run.set_defaults(func=_cmd_run)
+
+    # ab (RV64/ARM64 A/B harness + #3527 SPILL_NF_REGISTERS cosim)
+    p_ab = sub.add_parser(
+        "ab",
+        help="Run RV64/ARM64 A/B comparison, QEMU extension profile matrix (VLEN=128/256, Zfa, Zacas), and #3527 cosim probe.",
+    )
+    src = p_ab.add_mutually_exclusive_group(required=True)
+    src.add_argument("--asm", help="x86_64 assembly snippet (Intel syntax).")
+    src.add_argument("--hex", dest="hex_bytes", help="Raw x86_64 machine-code hex bytes.")
+    p_ab.add_argument("--arch", default="rv64", choices=("rv64", "arm64", "la64", "ppc64le", "x86_64"))
+    p_ab.add_argument("--box64", default=None, help="Primary Box64 binary (A).")
+    p_ab.add_argument("--box64-b", default=None, help="Optional candidate Box64 binary (B) for A/B diff.")
+    p_ab.add_argument("--build-dir", default="/tmp/box64-build-rv64", help="Fallback build dir for --box64.")
+    p_ab.add_argument("--tools-root", default=None, help="Directory containing sibling box64-* repos.")
+    p_ab.add_argument("--qemu-cpu", default=None, help="Explicit QEMU -cpu string.")
+    p_ab.add_argument("--rv64-profile", default=None, help="Single named RV64 CPU profile (e.g. vlen256_zfa).")
+    p_ab.add_argument("--rv64-profiles", default=None, help="Multi-profile sweep ('default', 'all', or comma-separated names).")
+    p_ab.add_argument("--nativeflags", type=int, choices=(0, 1), default=None, help="BOX64_DYNAREC_NATIVEFLAGS (0-1).")
+    p_ab.add_argument("--no-dynarec-test", action="store_true", help="Disable BOX64_DYNAREC_TEST (use with --compare-native).")
+    p_ab.add_argument("--cosim-3527", action="store_true", help="Run 3-way #3527 SPILL_NF_REGISTERS cosim matrix.")
+    p_ab.add_argument("--seed", type=int, default=None)
+    p_ab.add_argument("--seeds", default=None)
+    p_ab.add_argument("--fp-edges", action="store_true")
+    p_ab.add_argument("--fp-precision", choices=("f32", "f64", "both"), default="both")
+    p_ab.add_argument("--rounding-modes", action="store_true")
+    p_ab.add_argument("--compare-native", action="store_true")
+    p_ab.add_argument("--ignore-mxcsr-flags", action="store_true")
+    p_ab.add_argument("--scratch-reg", default=None)
+    p_ab.add_argument("--timeout", type=float, default=120.0)
+    p_ab.add_argument("--compact", action="store_true")
+    p_ab.set_defaults(func=_cmd_ab)
 
     return parser
 

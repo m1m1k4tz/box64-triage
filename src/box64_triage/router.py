@@ -429,6 +429,9 @@ def run_dynarec_pipeline(
     target_arch: str = "arm64",
     tools_root: str | Path | None = None,
     run_oracle: bool = False,
+    qemu_cpu: str | None = None,
+    rv64_profile: str | None = None,
+    nativeflags: int | None = None,
 ) -> DynarecPipelineResult:
     """Route B: Cross-check faulting opcode in box64-opcode-matrix and optionally box64-dynarec-oracle."""
     notes: list[str] = []
@@ -502,6 +505,12 @@ def run_dynarec_pipeline(
             ]
             if box64_bin:
                 ocmd.extend(["--box64", str(box64_bin)])
+            if qemu_cpu:
+                ocmd.extend(["--qemu-cpu", qemu_cpu])
+            elif rv64_profile:
+                ocmd.extend(["--rv64-profile", rv64_profile])
+            if nativeflags is not None:
+                ocmd.extend(["--nativeflags", str(nativeflags)])
             oproc = subprocess.run(ocmd, capture_output=True, text=True, timeout=60)
             if oproc.stdout.strip():
                 try:
@@ -540,6 +549,9 @@ def run_triage_pipeline(
     auto_apply: bool = False,
     build_dir: str | Path | None = None,
     skip_bisect: bool = False,
+    qemu_cpu: str | None = None,
+    rv64_profile: str | None = None,
+    nativeflags: int | None = None,
 ) -> TriageBundle:
     """Run the full Phase 2 + Phase 3 automated RCA state machine."""
     import shlex
@@ -610,6 +622,9 @@ def run_triage_pipeline(
             target_arch=target_arch,
             tools_root=tools_root,
             run_oracle=run_oracle,
+            qemu_cpu=qemu_cpu,
+            rv64_profile=rv64_profile,
+            nativeflags=nativeflags,
         )
         return TriageBundle(
             route="route_b_dynarec_bug",
@@ -638,3 +653,94 @@ def run_triage_pipeline(
         bisect=bisect_res,
         dynarec_result=dyn_res,
     )
+
+
+def run_ab_pipeline(
+    *,
+    arch: str,
+    box64_bin: str | Path,
+    box64_b: str | Path | None = None,
+    asm: str | None = None,
+    hex_bytes: str | None = None,
+    rv64_profile: str | None = None,
+    rv64_profiles: str | None = None,
+    qemu_cpu: str | None = None,
+    nativeflags: int | None = None,
+    no_dynarec_test: bool = False,
+    cosim_3527: bool = False,
+    seed: int | None = None,
+    seeds: str | None = None,
+    fp_edges: bool = False,
+    fp_precision: str = "both",
+    rounding_modes: bool = False,
+    compare_native: bool = False,
+    ignore_mxcsr_flags: bool = False,
+    scratch_reg: str | None = None,
+    tools_root: str | Path | None = None,
+    timeout: float = 120.0,
+) -> tuple[int, dict[str, object]]:
+    """Invoke box64-dynarec-oracle in RV64/ARM64 A/B or #3527 cosim harness mode."""
+    oracle_cmd = discover_tool(
+        "box64-dynarec-oracle",
+        "scripts/agent_verify_inst.py",
+        "box64-oracle",
+        tools_root=tools_root,
+    )
+    if not oracle_cmd:
+        return 2, {
+            "mode": "ab_harness",
+            "status": "error",
+            "error": "box64-dynarec-oracle tool not found alongside box64-triage or on PATH.",
+        }
+
+    cmd: list[str] = [
+        *oracle_cmd,
+        "--arch",
+        arch if arch != "x86_64" else "native",
+        "--box64",
+        str(box64_bin),
+    ]
+    if box64_b:
+        cmd.extend(["--box64-b", str(box64_b)])
+    if asm:
+        cmd.extend(["--asm", asm])
+    elif hex_bytes:
+        cmd.extend(["--hex", hex_bytes])
+    if qemu_cpu:
+        cmd.extend(["--qemu-cpu", qemu_cpu])
+    if rv64_profile:
+        cmd.extend(["--rv64-profile", rv64_profile])
+    if rv64_profiles:
+        cmd.extend(["--rv64-profiles", rv64_profiles])
+    if nativeflags is not None:
+        cmd.extend(["--nativeflags", str(nativeflags)])
+    if no_dynarec_test:
+        cmd.append("--no-dynarec-test")
+    if cosim_3527:
+        cmd.append("--cosim-3527")
+    if seed is not None:
+        cmd.extend(["--seed", str(seed)])
+    if seeds:
+        cmd.extend(["--seeds", seeds])
+    if fp_edges:
+        cmd.extend(["--fp-edges", "--fp-precision", fp_precision])
+    if rounding_modes:
+        cmd.append("--rounding-modes")
+    if compare_native:
+        cmd.append("--compare-native")
+    if ignore_mxcsr_flags:
+        cmd.append("--ignore-mxcsr-flags")
+    if scratch_reg:
+        cmd.extend(["--scratch-reg", scratch_reg])
+
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if proc.stdout.strip():
+        try:
+            return proc.returncode, json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            pass
+    return proc.returncode or 2, {
+        "mode": "ab_harness",
+        "status": "error",
+        "error": (proc.stderr or proc.stdout).strip() or f"box64-dynarec-oracle exited {proc.returncode}",
+    }
