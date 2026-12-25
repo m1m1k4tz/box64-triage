@@ -136,6 +136,75 @@ pip install -e .
 box64-triage --help
 ```
 
+## PR Regression Testing Examples (`box64-triage pr-test`)
+
+`box64-triage pr-test` automates out-of-tree **exact-base vs. PR-head** verification without ever modifying or switching branches in your main Box64 checkout. It creates isolated shared clones under `/tmp/`, builds both commits with `Ninja` + `ccache` (`-O1 -g1`), diffs `ctest` results to isolate `newly_failed` / `newly_fixed` tests, and optionally runs `box64-dynarec-oracle` A/B or `bench` micro-kernel comparisons.
+
+### 1. Regression-Test an Upstream Box32 PR (`ctest` Base vs. Head Diff)
+Verify a Box32 wrapper/loader PR (such as `ptitSeb/box64#4962`) against its exact base commit without pre-existing test noise:
+```bash
+./scripts/box64_triage.py pr-test \
+  --pr 4962 \
+  --box64-repo /path/to/box64 \
+  --box32 \
+  --ctest-regex "test0[1-9]|test1[0-9]" \
+  -j "$(nproc)"
+```
+
+### 2. Verify an RV64 DynaRec Fix Across VLEN & Extension Profiles
+Cross-compile both exact base and PR head for RV64 and A/B-verify a specific x86_64 instruction across `vlen128`, `vlen256`, and `vlen256_zfa` under `qemu-riscv64`:
+```bash
+./scripts/box64_triage.py pr-test \
+  --pr 4957 \
+  --box64-repo /path/to/box64 \
+  --arch rv64 \
+  --skip-ctest \
+  --rv64-profiles vlen128,vlen256,vlen256_zfa \
+  --nativeflags 0 \
+  --asm "dppd xmm0, xmm1, 0x33"
+```
+
+### 3. Gate an Optimization PR on Correctness + Emitted Codegen Deltas
+Ensure an RV64/ARM64 optimization PR stays bit-identical on curated micro-kernels while reporting exact `Δ host insts`, `Δ vsetvli`, `Δ branches`, `Δ fences`, and `Δ native bytes`:
+```bash
+./scripts/box64_triage.py pr-test \
+  --pr 5001 \
+  --box64-repo /path/to/box64 \
+  --arch rv64 \
+  --skip-ctest \
+  --rv64-profile vlen256_zfa \
+  --nativeflags 0 \
+  --bench-kernels default \
+  -j 4 \
+  -o /tmp/pr5001_bench.json
+```
+
+### 4. Compare Local Branches or Commits Offline (Before Opening a PR)
+Test a local feature branch against `main` (or any two commits) without fetching from GitHub:
+```bash
+./scripts/box64_triage.py pr-test \
+  --box64-repo /path/to/box64 \
+  --base-ref main \
+  --head-ref my-rv64-fix \
+  --arch rv64 \
+  --box32 \
+  --skip-ctest \
+  --box32-preset x87_fpu
+```
+
+### 5. Pipe PR Regression Output into Signal-Only CI RCA (`box64-ci-rca`)
+Save structured JSON with `-o` and strip all noise (including pre-existing base failures) via [box64-ci-rca](https://github.com/m1m1k4tz/box64-ci-rca):
+```bash
+./scripts/box64_triage.py pr-test \
+  --pr 4962 \
+  --box64-repo /path/to/box64 \
+  --box32 \
+  --format json \
+  -o /tmp/pr_test.json
+
+box64-ci-rca extract /tmp/pr_test.json --annotations --fail-on-error
+```
+
 ## Box32 Support
 - **`build --box32` / `--box32-binfmt`**: Appends `-DBOX32=ON` (and `-DBOX32_BINFMT=ON` on native builds only, forced `OFF` on cross-compiles), isolates the default build directory to `*_box32`, and warns early if a target architecture (such as `ppc64le`) lacks Box32 DynaRec tables.
 - **Automatic `ELFCLASS32` (`EM_386`) guest triage**: `run` tags `rca_report.json`/`rca_report.md` with `"guest_arch": "i386"`, `"mode": "box32"`, verifies the Box64 binary includes Box32 support, auto-sets `BOX64_LD_LIBRARY_PATH=<repo>/x86lib` when unset, extracts 32-bit `EIP` / `EAX`–`EDI` registers, routes 32-bit `MAP_32BIT` / `>0xc0000000` exhaustion to `route_d_box32_mmap_exhaustion`, and adds `BOX64_DYNAREC_ALIGNED_ATOMICS=1` to Step 2 bisection.
@@ -147,7 +216,7 @@ box64-triage --help
 ### General
 - **Triage incoming GitHub crash reports in one command**: Point `box64-triage run` at a failing app or reproducer to automatically capture `BOX64_LOG=1`/`BOX64_SHOWSEGV=1`, classify whether it is a missing wrapper (Route A) or DynaRec bug (Route B), bisect `DYNAREC=0` / `STRONGMEM=2` / `SAFEFLAGS=2` / `BIGBLOCK=0`, and emit a compact `rca_report.md` ready to paste into an issue comment.
 - **Separate wrapper gaps from DynaRec bugs quickly**: When a game or app crashes with `Symbol ... not found` or `Cannot dlopen`, `wrapper-flow` identifies the host `.so`, checks whether the symbol is missing or commented out (`//GO`), stages stubs in `/tmp/`, and flags complex wrappers (`GOM`/`DATAM`, callbacks, struct conversions) that need human review—without modifying your checkout.
-- **Regression-test PRs locally**: Build baseline and candidate commits out-of-tree with `box64-triage build` (`Ninja` + `mold` + `ccache` at `-O1 -g1`) and run `box64-triage ab --box64 <base> --box64-b <pr>` to confirm a fix resolves the failing instruction without introducing regressions or unexpected codegen diffs.
+- **Automate exact-base vs. PR-head regression testing**: Run `box64-triage pr-test --pr <N> --box64-repo /path/to/box64` to clone both commits into isolated `/tmp/` workspaces, build with `Ninja` + `ccache`, diff `ctest` failures (`newly_failed` / `newly_fixed`), and optionally gate on oracle A/B or `bench` codegen deltas—without touching your main checkout.
 - **Fast Wine / WoW64 repro loops**: Use `box64-triage wine-env` to spin up a throwaway CoW overlay prefix with a warm `wineserver`, avoiding cold-boot overhead when iterating on Windows game reports.
 
 ### 32-bit (Box32) Specific
@@ -157,7 +226,7 @@ box64-triage --help
 - **Smoke-test Box32 edge cases with `ab --box32-preset`**: Quickly exercise `x87_fpu`, `tls_gs`, and `flags32` (`pushfd`/`popfd`) snippets across 32-bit Box32 builds.
 
 ### RISC-V (RV64) Specific
-- **Review and iterate on RV64 PRs without physical boards**: `box64-triage build --arch rv64` cross-compiles cleanly with `riscv64-linux-gnu-gcc` (preserving `-O1 -g1`), and `box64-triage run --arch rv64` auto-detects the ELF `e_machine` header and wraps it under `qemu-riscv64`.
+- **Review and iterate on RV64 PRs without physical boards**: `box64-triage pr-test --pr <N> --arch rv64` (or `build --arch rv64`) cross-compiles cleanly with `riscv64-linux-gnu-gcc` (preserving `-O1 -g1`), and `run`/`ab`/`bench` auto-detect the ELF `e_machine` header and wrap execution under `qemu-riscv64`.
 - **Catch `VLEN=128` vs. `VLEN=256` & extension-gated regressions**: Run `box64-triage ab --rv64-profiles vlen128,vlen256,vlen256_zfa` to test a PR across StarFive/Milk-V-class (`VLEN=128`), SpacemiT/BPI-F3-class (`VLEN=256`), and Zfa/non-Zfa targets in a single sweep.
 - **Isolate RV64 `NATIVEFLAGS` / `#3527` failures**: Route B bisection automatically inserts `NATIVEFLAGS=0` on RV64/LA64/PPC64LE, and `box64-triage ab --cosim-3527` distinguishes `env.c` forcing `nativeflags=0` under `BOX64_DYNAREC_TEST` from real `SPILL_NF_REGISTERS` divergence.
 - **Pre-screen board-specific extension bugs**: Run `box64-triage rv64-profiles` to see which extensions your local QEMU supports (`Zba`/`Zbb`/`Zbc`/`Zbs`, `Zfa`, `Zicond`, `Zvkned`, `Zacas`) before filing or reviewing hardware-dependent issues.
@@ -169,11 +238,11 @@ Detailed guides covering internals, CLI schemas, heuristics, Box32, RV64 cross-b
 | Guide | Contents |
 | :--- | :--- |
 | [Architecture & Design](docs/ARCHITECTURE.md) | Module map, unified RCA state machine (Routes A–D + `passed`), companion tool discovery, output tree, 4k-token budget, and Python API. |
-| [CLI & JSON Schema Reference](docs/CLI_REFERENCE.md) | Every subcommand (`build`, `wine-env`, `run`, `wrapper-flow`, `rv64-profiles`, `ab`, `bench`), all flags/defaults/exit codes, CMake matrix, and `rca_report.json` schema. |
+| [CLI & JSON Schema Reference](docs/CLI_REFERENCE.md) | Every subcommand (`build`, `wine-env`, `run`, `wrapper-flow`, `rv64-profiles`, `ab`, `bench`, `pr-test`), all flags/defaults/exit codes, CMake matrix, and `rca_report.json` schema. |
 | [Classification & Bisection](docs/CLASSIFICATION_AND_BISECTION.md) | Step 1 log regexes and signal priority, x86/VEX prefix-opcode decoder, Step 2 flag-sweep matrices, early-stop rule, and subsystem inference. |
 | [Wrapper Pipeline & Box32 Guide](docs/WRAPPER_AND_BOX32_GUIDE.md) | Phase 3 `box64-wrapper-diff` + `/tmp/` `wrapperhelper` flow, minimal `libc` fallback, trivial vs. complex rules, `--auto-apply`, `src/wrapped32/`, and `ab --box32-preset`. |
 | [RV64 & Cross-Arch Workflows](docs/RV64_AND_CROSS_ARCH.md) | Cross-compiler & QEMU auto-wrapping (`e_machine`), RV64 CPU profiles (`run` vs. `ab`), `#3527` (`SPILL_NF_REGISTERS`) workflows, and maintainer recipes. |
-| [Testing & Troubleshooting](docs/TESTING_AND_TROUBLESHOOTING.md) | 29-test inventory (including live RV64 `bench` & `ab` E2E), environment gates, and common operational fixes. |
+| [Testing & Troubleshooting](docs/TESTING_AND_TROUBLESHOOTING.md) | Test inventory (including live RV64 `bench`, `ab`, and `pr-test` suites), environment gates, and common operational fixes. |
 
 ## Running Tests
 
