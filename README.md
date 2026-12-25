@@ -92,6 +92,20 @@ pip install -e .
 box64-triage --help
 ```
 
+## Use Cases for Maintainers
+
+### General
+- **Triage incoming GitHub crash reports in one command**: Point `box64-triage run` at a failing app or reproducer to automatically capture `BOX64_LOG=1`/`BOX64_SHOWSEGV=1`, classify whether it is a missing wrapper (Route A) or DynaRec bug (Route B), bisect `DYNAREC=0` / `STRONGMEM=2` / `SAFEFLAGS=2` / `BIGBLOCK=0`, and emit a compact `rca_report.md` ready to paste into an issue comment.
+- **Separate wrapper gaps from DynaRec bugs quickly**: When a game or app crashes with `Symbol ... not found` or `Cannot dlopen`, `wrapper-flow` identifies the host `.so`, checks whether the symbol is missing or commented out (`//GO`), stages stubs in `/tmp/`, and flags complex wrappers (`GOM`/`DATAM`, callbacks, struct conversions) that need human review—without modifying your checkout.
+- **Regression-test PRs locally**: Build baseline and candidate commits out-of-tree with `box64-triage build` (`Ninja` + `mold` + `ccache` at `-O1 -g1`) and run `box64-triage ab --box64 <base> --box64-b <pr>` to confirm a fix resolves the failing instruction without introducing regressions or unexpected codegen diffs.
+- **Fast Wine / WoW64 repro loops**: Use `box64-triage wine-env` to spin up a throwaway CoW overlay prefix with a warm `wineserver`, avoiding cold-boot overhead when iterating on Windows game reports.
+
+### RISC-V (RV64) Specific
+- **Review and iterate on RV64 PRs without physical boards**: `box64-triage build --arch rv64` cross-compiles cleanly with `riscv64-linux-gnu-gcc` (preserving `-O1 -g1`), and `box64-triage run --arch rv64` auto-detects the ELF `e_machine` header and wraps it under `qemu-riscv64`.
+- **Catch `VLEN=128` vs. `VLEN=256` & extension-gated regressions**: Run `box64-triage ab --rv64-profiles vlen128,vlen256,vlen256_zfa` to test a PR across StarFive/Milk-V-class (`VLEN=128`), SpacemiT/BPI-F3-class (`VLEN=256`), and Zfa/non-Zfa targets in a single sweep.
+- **Isolate RV64 `NATIVEFLAGS` / `#3527` failures**: Route B bisection automatically inserts `NATIVEFLAGS=0` on RV64/LA64/PPC64LE, and `box64-triage ab --cosim-3527` distinguishes `env.c` forcing `nativeflags=0` under `BOX64_DYNAREC_TEST` from real `SPILL_NF_REGISTERS` divergence.
+- **Pre-screen board-specific extension bugs**: Run `box64-triage rv64-profiles` to see which extensions your local QEMU supports (`Zba`/`Zbb`/`Zbc`/`Zbs`, `Zfa`, `Zicond`, `Zvkned`, `Zacas`) before filing or reviewing hardware-dependent issues.
+
 ## Running Tests
 
 ```bash
