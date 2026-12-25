@@ -144,6 +144,44 @@ MICRO_KERNELS: dict[str, MicroKernelSpec] = {
         m32=True,
         default=False,
     ),
+    "vex128_fma_loop": MicroKernelSpec(
+        name="vex128_fma_loop",
+        category="avx",
+        description="128-bit VEX.128 FMA hot loop (VLEN=128 AVX enablement + simd_transform backedge spill & vsetvli ping-pong target)",
+        asm=(
+            "vxorps xmm0, xmm0, xmm0; mov ecx, 4; "
+            ".Lvex_fma_loop: vmovups xmm3, xmmword ptr [rdi]; vmovups xmm4, xmmword ptr [rdi+16]; "
+            "vfmadd231ps xmm0, xmm3, xmm4; dec ecx; jg .Lvex_fma_loop"
+        ),
+        scratch_reg="rdi",
+        seed_avx=True,
+        default=False,
+    ),
+    "sse41_dppd_loop": MicroKernelSpec(
+        name="sse41_dppd_loop",
+        category="simd",
+        description="SSE4.1 DPPD + ADDSD hot loop (tracks remaining 66 0F 3A 41 scalar fallback and vector spill overhead)",
+        asm=(
+            "pxor xmm0, xmm0; mov ecx, 4; "
+            ".Ldppd_loop: movupd xmm1, xmmword ptr [rdi]; movupd xmm2, xmmword ptr [rdi+16]; "
+            "dppd xmm1, xmm2, 0x31; addsd xmm0, xmm1; dec ecx; jg .Ldppd_loop"
+        ),
+        scratch_reg="rdi",
+        default=False,
+    ),
+    "vex128_vlen128_hazards": MicroKernelSpec(
+        name="vex128_vlen128_hazards",
+        category="avx",
+        description="VEX.128 opcodes covering audited VLEN=128 RVV hazards (VUNPCKHPS, VPUNPCKH*, VPACKUS*, VHADD/SUBPS, VPHMINPOSUW, VMPSADBW)",
+        asm=(
+            "vunpckhps xmm0, xmm1, xmm2; vpunpckhbw xmm3, xmm1, xmm2; vpunpckhwd xmm4, xmm1, xmm2; "
+            "vpunpckhdq xmm5, xmm1, xmm2; vpackuswb xmm0, xmm3, xmm4; vpackusdw xmm0, xmm0, xmm5; "
+            "vhaddps xmm1, xmm1, xmm2; vhsubps xmm2, xmm1, xmm2; vphminposuw xmm3, xmm0; "
+            "vmpsadbw xmm0, xmm3, xmm4, 0x00"
+        ),
+        seed_avx=True,
+        default=False,
+    ),
 }
 
 
@@ -383,6 +421,10 @@ def run_micro_bench(
     total_b_branches = 0
     total_a_fences = 0
     total_b_fences = 0
+    total_a_ct_insts = 0
+    total_b_ct_insts = 0
+    total_a_zero_stores = 0
+    total_b_zero_stores = 0
     total_a_native_bytes = 0
     total_b_native_bytes = 0
     have_b_totals = False
@@ -436,6 +478,8 @@ def run_micro_bench(
             total_a_vsetvli += int(a_m.get("vsetvli_count", 0) or 0)
             total_a_branches += int(a_m.get("branch_count", 0) or 0)
             total_a_fences += int(a_m.get("fence_count", 0) or 0)
+            total_a_ct_insts += int(a_m.get("cache_transform_inst_count", 0) or 0)
+            total_a_zero_stores += int(a_m.get("emu_zero_store_count", 0) or 0)
             total_a_native_bytes += int(a_m.get("snippet_native_bytes", 0) or 0)
         if b_m:
             have_b_totals = True
@@ -443,6 +487,8 @@ def run_micro_bench(
             total_b_vsetvli += int(b_m.get("vsetvli_count", 0) or 0)
             total_b_branches += int(b_m.get("branch_count", 0) or 0)
             total_b_fences += int(b_m.get("fence_count", 0) or 0)
+            total_b_ct_insts += int(b_m.get("cache_transform_inst_count", 0) or 0)
+            total_b_zero_stores += int(b_m.get("emu_zero_store_count", 0) or 0)
             total_b_native_bytes += int(b_m.get("snippet_native_bytes", 0) or 0)
 
         row: dict[str, object] = {
@@ -484,6 +530,8 @@ def run_micro_bench(
             "vsetvli_count": total_a_vsetvli,
             "branch_count": total_a_branches,
             "fence_count": total_a_fences,
+            "cache_transform_inst_count": total_a_ct_insts,
+            "emu_zero_store_count": total_a_zero_stores,
             "snippet_native_bytes": total_a_native_bytes,
         },
     }
@@ -493,6 +541,8 @@ def run_micro_bench(
             "vsetvli_count": total_b_vsetvli,
             "branch_count": total_b_branches,
             "fence_count": total_b_fences,
+            "cache_transform_inst_count": total_b_ct_insts,
+            "emu_zero_store_count": total_b_zero_stores,
             "snippet_native_bytes": total_b_native_bytes,
         }
         summary["delta_totals"] = {
@@ -500,6 +550,8 @@ def run_micro_bench(
             "vsetvli_count": total_b_vsetvli - total_a_vsetvli,
             "branch_count": total_b_branches - total_a_branches,
             "fence_count": total_b_fences - total_a_fences,
+            "cache_transform_inst_count": total_b_ct_insts - total_a_ct_insts,
+            "emu_zero_store_count": total_b_zero_stores - total_a_zero_stores,
             "snippet_native_bytes": total_b_native_bytes - total_a_native_bytes,
         }
 
@@ -887,11 +939,11 @@ def render_bench_markdown(report: dict[str, object]) -> str:
         lines.append("")
 
         if has_b:
-            lines.append("| Kernel | Status | A Insts | B Insts | Δ Insts | Δ `vsetvli` | Δ Branch | Δ Fence | Δ Bytes |")
-            lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+            lines.append("| Kernel | Status | A Insts | B Insts | Δ Insts | Δ `vsetvli` | Δ CT Spills | Δ Zero SD | Δ Branch | Δ Fence | Δ Bytes |")
+            lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
         else:
-            lines.append("| Kernel | Category | Status | Host Insts | `vsetvli` | RVV | Branches | Fences | Native Bytes |")
-            lines.append("| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |")
+            lines.append("| Kernel | Category | Status | Host Insts | `vsetvli` | RVV | CT Spills | Zero SD | Branches | Fences | Native Bytes |")
+            lines.append("| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
 
         for row in report.get("kernels") or []:
             assert isinstance(row, dict)
@@ -904,6 +956,8 @@ def render_bench_markdown(report: dict[str, object]) -> str:
                     f"| {row.get('a_host_inst_count', '-')} | {row.get('b_host_inst_count', '-')} "
                     f"| {_fmt_delta(row.get('emitted_inst_delta'))} "
                     f"| {_fmt_delta(deltas.get('vsetvli_count'))} "
+                    f"| {_fmt_delta(deltas.get('cache_transform_inst_count'))} "
+                    f"| {_fmt_delta(deltas.get('emu_zero_store_count'))} "
                     f"| {_fmt_delta(deltas.get('branch_count'))} "
                     f"| {_fmt_delta(deltas.get('fence_count'))} "
                     f"| {_fmt_delta(deltas.get('snippet_native_bytes'))} |"
@@ -912,7 +966,10 @@ def render_bench_markdown(report: dict[str, object]) -> str:
                 lines.append(
                     f"| `{row.get('kernel')}` | `{row.get('category')}` | `{row.get('status')}` "
                     f"| {a_m.get('host_inst_count', '-')} | {a_m.get('vsetvli_count', '-')} "
-                    f"| {a_m.get('rvv_inst_count', '-')} | {a_m.get('branch_count', '-')} "
+                    f"| {a_m.get('rvv_inst_count', '-')} "
+                    f"| {a_m.get('cache_transform_inst_count', '-')} "
+                    f"| {a_m.get('emu_zero_store_count', '-')} "
+                    f"| {a_m.get('branch_count', '-')} "
                     f"| {a_m.get('fence_count', '-')} | {a_m.get('snippet_native_bytes', '-')} |"
                 )
         lines.append("")
@@ -1037,6 +1094,8 @@ def compare_bench_reports(
             "host_inst_count",
             "vsetvli_count",
             "rvv_inst_count",
+            "cache_transform_inst_count",
+            "emu_zero_store_count",
             "branch_count",
             "fence_count",
             "snippet_native_bytes",

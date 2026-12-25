@@ -102,6 +102,20 @@ RV64_CPU_PROFILES: dict[str, Rv64CpuProfile] = {
         vlen=256,
         extensions=("v", "zba", "zbb", "zbs", "zfa"),
     ),
+    "rvv128-zvbb": Rv64CpuProfile(
+        name="rvv128-zvbb",
+        cpu_spec="rv64,v=true,vext_spec=v1.0,vlen=128,zba=true,zbb=true,zbs=true,zvbb=true",
+        description="RVV 1.0 VLEN=128 + Zba/Zbb/Zbs + Zvbb (VUNPCKHPS / VPHMINPOSUW fast paths)",
+        vlen=128,
+        extensions=("v", "zba", "zbb", "zbs", "zvbb"),
+    ),
+    "rvv256-zvbb": Rv64CpuProfile(
+        name="rvv256-zvbb",
+        cpu_spec="rv64,v=true,vext_spec=v1.0,vlen=256,zba=true,zbb=true,zbs=true,zvbb=true",
+        description="RVV 1.0 VLEN=256 + Zba/Zbb/Zbs + Zvbb (VUNPCKHPS / VPHMINPOSUW fast paths)",
+        vlen=256,
+        extensions=("v", "zba", "zbb", "zbs", "zvbb"),
+    ),
     "rvv128-zacas": Rv64CpuProfile(
         name="rvv128-zacas",
         cpu_spec="rv64,v=true,vext_spec=v1.0,vlen=128,zba=true,zbb=true,zbs=true,zfa=true,zacas=true",
@@ -141,6 +155,8 @@ TRIAGE_TO_ORACLE_RV64_PROFILE: dict[str, str] = {
     "rvv256": "vlen256",
     "rvv128-zfa": "vlen128_zfa",
     "rvv256-zfa": "vlen256_zfa",
+    "rvv128-zvbb": "vlen128_zvbb",
+    "rvv256-zvbb": "vlen256_zvbb",
     "rvv128-zacas": "vlen128_zfa_zacas",
     "rvv256-zacas": "vlen256_zfa_zacas",
 }
