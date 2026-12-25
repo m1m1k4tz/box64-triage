@@ -100,21 +100,33 @@ Zero third-party Python dependencies (Python 3.10+ stdlib only) and **read-only 
   --box64 /tmp/box64-build-rv64_box32/box64 \
   --box32-preset x87_fpu
 
-# 13. Run micro-kernel codegen & A/B benchmarks (gating correctness + RVV/branch/fence/byte deltas)
+# 13. Run micro-kernel codegen & A/B benchmarks in parallel (gating correctness + RVV/branch/fence/byte deltas)
 ./scripts/box64_triage.py bench \
   --arch rv64 \
   --box64 /tmp/box64-build-rv64/box64 \
   --box64-b /tmp/box64-build-rv64-opt/box64 \
   --rv64-profile vlen256_zfa \
-  --nativeflags 0
+  --nativeflags 0 \
+  -j 4 \
+  -o /tmp/bench_rv64.json
 
-# 14. Profile a real guest binary (missing-opcode hotspots, emitted block stats, median wall time)
+# 14. Diff two saved baseline/candidate benchmark JSON reports offline
+./scripts/box64_triage.py bench --compare-json /tmp/bench_base.json /tmp/bench_cand.json
+
+# 15. Profile a real guest binary (missing-opcode hotspots, emitted block stats, median wall time)
 ./scripts/box64_triage.py bench \
   --arch rv64 \
   --box64 /tmp/box64-build-rv64/box64 \
   --rv64-profile vlen256_zfa \
   --runs 3 \
   -- /path/to/benchmark_app --iters 1000
+
+# 16. Automate out-of-tree exact-base vs. PR-head regression testing (build + ctest + optional bench/AB)
+./scripts/box64_triage.py pr-test \
+  --pr 4962 \
+  --box64-repo /path/to/box64 \
+  --box32 \
+  --ctest-regex "test0[1-9]"
 ```
 
 Or install as a CLI command:

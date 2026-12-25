@@ -169,6 +169,124 @@ class TestBenchParsersAndUnit(unittest.TestCase):
         self.assertEqual(args.jobs, 4)
         self.assertEqual(args.format, "json")
 
+    def test_parallel_micro_bench_preserves_order(self) -> None:
+        from unittest import mock
+        from box64_triage.bench import run_micro_bench
+
+        def _fake_ab(**kwargs):
+            asm = kwargs["asm"]
+            inst_cnt = 10 if "add rax" in asm else 20
+            return 0, {
+                "status": "pass",
+                "entries": [
+                    {
+                        "status": "pass",
+                        "host_inst_count": inst_cnt,
+                        "codegen_metrics": {
+                            "host_inst_count": inst_cnt,
+                            "vsetvli_count": 1,
+                            "rvv_inst_count": 2,
+                            "branch_count": 0,
+                            "fence_count": 0,
+                            "snippet_native_bytes": inst_cnt * 4,
+                        },
+                    }
+                ],
+            }
+
+        with mock.patch("box64_triage.bench.run_ab_pipeline", side_effect=_fake_ab):
+            rep = run_micro_bench(
+                arch="rv64",
+                box64_bin="/tmp/box64",
+                kernels_spec="alu_flags_loop,sse_fma_vec,avx2_shuffle_perm",
+                jobs=3,
+            )
+        self.assertEqual(rep["status"], "pass")
+        self.assertEqual(
+            [r["kernel"] for r in rep["kernels"]],
+            ["alu_flags_loop", "sse_fma_vec", "avx2_shuffle_perm"],
+        )
+        self.assertEqual(rep["summary"]["passed"], 3)
+
+    def test_compare_bench_reports_micro_and_macro_cli(self) -> None:
+        from box64_triage.bench import compare_bench_reports
+        from box64_triage.cli import main as cli_main
+
+        base_micro = {
+            "mode": "bench_micro",
+            "status": "pass",
+            "arch": "rv64",
+            "box64_a": "/tmp/a",
+            "kernels": [
+                {
+                    "kernel": "sse_fma_vec",
+                    "category": "sse",
+                    "status": "pass",
+                    "a_host_inst_count": 20,
+                    "a_codegen_metrics": {
+                        "host_inst_count": 20,
+                        "vsetvli_count": 4,
+                        "rvv_inst_count": 6,
+                        "branch_count": 1,
+                        "fence_count": 0,
+                        "snippet_native_bytes": 80,
+                    },
+                }
+            ],
+        }
+        cand_micro = {
+            "mode": "bench_micro",
+            "status": "pass",
+            "arch": "rv64",
+            "box64_a": "/tmp/b",
+            "kernels": [
+                {
+                    "kernel": "sse_fma_vec",
+                    "category": "sse",
+                    "status": "pass",
+                    "a_host_inst_count": 15,
+                    "a_codegen_metrics": {
+                        "host_inst_count": 15,
+                        "vsetvli_count": 2,
+                        "rvv_inst_count": 6,
+                        "branch_count": 0,
+                        "fence_count": 0,
+                        "snippet_native_bytes": 60,
+                    },
+                }
+            ],
+        }
+        comp = compare_bench_reports(base_micro, cand_micro)
+        self.assertEqual(comp["status"], "pass")
+        self.assertEqual(comp["summary"]["delta_totals"]["host_inst_count"], -5)
+        self.assertEqual(comp["summary"]["delta_totals"]["vsetvli_count"], -2)
+        self.assertEqual(comp["kernels"][0]["emitted_inst_delta"], -5)
+        md = render_bench_markdown(comp)
+        self.assertIn("-5", md)
+
+        with tempfile.TemporaryDirectory() as td:
+            p_base = Path(td) / "base.json"
+            p_cand = Path(td) / "cand.json"
+            p_out = Path(td) / "diff.json"
+            p_base.write_text(json.dumps(base_micro), encoding="utf-8")
+            p_cand.write_text(json.dumps(cand_micro), encoding="utf-8")
+            rc = cli_main(
+                [
+                    "bench",
+                    "--compare-json",
+                    str(p_base),
+                    str(p_cand),
+                    "--format",
+                    "json",
+                    "-o",
+                    str(p_out),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            saved = json.loads(p_out.read_text(encoding="utf-8"))
+            self.assertTrue(saved["compared_from_json"])
+            self.assertEqual(saved["summary"]["delta_totals"]["snippet_native_bytes"], -20)
+
 
 @unittest.skipUnless(
     bool(RV64_BOX64) and Path(RV64_BOX64 or "").is_file() and _has_qemu_riscv64(),

@@ -301,3 +301,39 @@ Every `box64-triage run` writes `<out-dir>/rca_report.json` with the following t
 ```
 
 On **Route A** (`route_a_wrapper_gap`), `bisect` and `dynarec_result` are `null`, and `wrapper_result` is populated with `log_triage`, `candidates[]`, `merged_headers`, `wrapperhelper_ran`, `wrapperhelper_notes`, `auto_applied`, `rebuild_seconds`, and `repro_cleared`.
+
+---
+
+## `box64-triage bench --compare-json`
+
+Compare two previously saved `bench` JSON reports (micro-kernel or macro workload) without re-running QEMU or Box64:
+
+```bash
+box64-triage bench --compare-json /tmp/base.json /tmp/cand.json [--format markdown|json] [-o /tmp/diff.json]
+```
+
+Micro-kernel runs also parallelize across kernels automatically when `-j N` (`N > 1`) is specified while preserving kernel order.
+
+---
+
+## `box64-triage pr-test`
+
+Automate out-of-tree exact-base vs. PR-head regression testing without modifying your local Box64 checkout:
+
+```bash
+box64-triage pr-test \
+  --pr <NUMBER> \
+  --box64-repo /path/to/box64 \
+  [--arch rv64|arm64|x86_64] \
+  [--box32] \
+  [--ctest-regex <REGEX> | --skip-ctest] \
+  [--asm "<SNIPPET>" | --box32-preset x87_fpu] \
+  [--bench-kernels default] \
+  [--format markdown|json] [-o /tmp/pr_report.json]
+```
+
+Key flags:
+- `--pr <NUMBER>` / `--remote-url <URL>`: fetches `pull/<N>/head` into an isolated shared clone under `--work-dir` (default `/tmp/box64-pr-test-pr-<N>`).
+- `--base-ref` / `--head-ref`: compare any two local git refs/commits offline instead of fetching a GitHub PR.
+- Builds both exact base (`merge-base` or `HEAD^1`) and PR head via `Ninja` + `ccache`, runs `ctest --output-on-failure` on both to flag `newly_failed` / `newly_fixed` tests, and optionally runs `ab` or `bench` A/B diffs.
+
