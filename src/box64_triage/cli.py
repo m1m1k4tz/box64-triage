@@ -10,6 +10,7 @@ from pathlib import Path
 import sys
 
 from .builder import configure_and_build_agent, generate_warm_wine_script
+from .qemu import probe_all_rv64_profiles
 from .report import render_rca_markdown, write_rca_bundle
 from .router import run_ab_pipeline, run_triage_pipeline, run_wrapper_pipeline
 
@@ -120,8 +121,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
         auto_apply=args.auto_apply,
         build_dir=args.build_dir,
         skip_bisect=args.skip_bisect,
+        qemu_bin=args.qemu,
         qemu_cpu=args.qemu_cpu,
         rv64_profile=args.rv64_profile,
+        sysroot=args.sysroot,
+        no_qemu=args.no_qemu,
         nativeflags=args.nativeflags,
     )
     md_path, json_path = write_rca_bundle(bundle, args.out_dir)
@@ -136,6 +140,17 @@ def _cmd_run(args: argparse.Namespace) -> int:
         sys.stdout.write(f"\nSaved RCA bundle: {md_path} and {json_path}\n")
 
     return 0 if bundle.route == "passed" else 1
+
+
+def _cmd_rv64_profiles(args: argparse.Namespace) -> int:
+    rows = probe_all_rv64_profiles(qemu_bin=args.qemu)
+    if args.format == "json":
+        sys.stdout.write(json.dumps({"profiles": rows}, indent=2) + "\n")
+    else:
+        for row in rows:
+            status = "OK" if row["supported"] else f"UNSUPPORTED ({row['error']})"
+            sys.stdout.write(f"{row['name']:14s} [{status}] {row['effective_cpu_spec']}\n")
+    return 0
 
 
 def _cmd_ab(args: argparse.Namespace) -> int:
@@ -264,8 +279,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--out-dir", default="/tmp/box64-triage-out", help="Directory for logs and RCA bundle.")
     p_run.add_argument("--tools-root", default=None, help="Directory containing sibling box64-* repos.")
     p_run.add_argument("--arch", default="arm64", choices=("arm64", "rv64", "la64", "ppc64le", "x86_64"))
-    p_run.add_argument("--qemu-cpu", default=None, help="Optional QEMU -cpu forwarded to box64-dynarec-oracle.")
-    p_run.add_argument("--rv64-profile", default=None, help="Named RV64 QEMU profile forwarded to oracle.")
+    p_run.add_argument("--qemu", default=None, help="Explicit QEMU user-mode binary for cross-arch Box64.")
+    p_run.add_argument("--qemu-cpu", default=None, help="Optional QEMU -cpu forwarded to QEMU and box64-dynarec-oracle.")
+    p_run.add_argument("--rv64-profile", default=None, help="Named RV64 QEMU profile forwarded to QEMU and oracle.")
+    p_run.add_argument("--sysroot", default=None, help="Target sysroot passed to QEMU -L (auto-detected if omitted).")
+    p_run.add_argument("--no-qemu", action="store_true", help="Disable automatic QEMU wrapping for cross-arch Box64.")
     p_run.add_argument("--nativeflags", type=int, choices=(0, 1), default=None, help="BOX64_DYNAREC_NATIVEFLAGS forwarded to oracle.")
     p_run.add_argument("--support-header", default=None, help="Optional C header for Route A wrapperhelper solving.")
     p_run.add_argument("--env", action="append", default=[], help="Extra KEY=VAL env override (repeatable).")
@@ -276,6 +294,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--format", choices=("markdown", "json"), default="markdown")
     p_run.add_argument("cmd", nargs=argparse.REMAINDER, help="Failing guest command after '--'.")
     p_run.set_defaults(func=_cmd_run)
+
+    # rv64-profiles
+    p_prof = sub.add_parser(
+        "rv64-profiles",
+        help="List and probe RV64 QEMU CPU profiles (VLEN=128/256, Zba/Zbb/Zbs, Zfa, Zacas).",
+    )
+    p_prof.add_argument("--qemu", default=None, help="Explicit qemu-riscv64 binary path.")
+    p_prof.add_argument("--format", choices=("text", "json"), default="text")
+    p_prof.set_defaults(func=_cmd_rv64_profiles)
 
     # ab (RV64/ARM64 A/B harness + #3527 SPILL_NF_REGISTERS cosim)
     p_ab = sub.add_parser(

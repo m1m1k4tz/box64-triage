@@ -262,11 +262,12 @@ def capture_baseline(
     target_cmd: list[str],
     out_dir: str | Path,
     *,
+    exec_prefix: list[str] | None = None,
     extra_env: dict[str, str] | None = None,
     timeout: float = 60.0,
     tail_lines: int = 80,
 ) -> BaselineCapture:
-    """Run the failing command under Box64 with BOX64_LOG=1 and BOX64_SHOWSEGV=1."""
+    """Run the failing command under Box64 (+ optional QEMU-user prefix) with BOX64_LOG=1 and BOX64_SHOWSEGV=1."""
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     stdout_file = out_path / "baseline.stdout.log"
@@ -282,7 +283,7 @@ def capture_baseline(
 
     env = os.environ.copy()
     env.update(env_overrides)
-    full_cmd = [str(box64_bin), *target_cmd]
+    full_cmd = [*(exec_prefix or []), str(box64_bin), *target_cmd]
 
     t0 = time.monotonic()
     timed_out = False

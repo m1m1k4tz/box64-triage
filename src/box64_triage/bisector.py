@@ -68,6 +68,8 @@ def _infer_dynarec_subsystem(masking_flags: list[str]) -> str:
         return "memory_ordering_strongmem"
     if "SAFEFLAGS=2" in masking_flags:
         return "flag_liveness_safeflags"
+    if "NATIVEFLAGS=0" in masking_flags:
+        return "nativeflags_fusion"
     if "BIGBLOCK=0" in masking_flags:
         return "cross_block_bigblock_or_cache"
     if "DYNAREC=0" in masking_flags:
@@ -75,19 +77,36 @@ def _infer_dynarec_subsystem(masking_flags: list[str]) -> str:
     return "dynarec_other"
 
 
+def default_bisect_matrix_for_arch(target_arch: str | None = None) -> list[tuple[str, dict[str, str], str]]:
+    """Return the default bisection matrix, adding NATIVEFLAGS=0 for RV64/LA64/PPC64LE."""
+    steps = list(DEFAULT_BISECT_MATRIX)
+    if target_arch in ("rv64", "la64", "ppc64le"):
+        steps.insert(
+            3,
+            (
+                "NATIVEFLAGS=0",
+                {"BOX64_DYNAREC_NATIVEFLAGS": "0"},
+                "Disable native flags fusion (isolates RV64/LA64/PPC64LE nativeflags bugs)",
+            ),
+        )
+    return steps
+
+
 def bisect_dynarec_flags(
     box64_bin: str | Path,
     target_cmd: list[str],
     out_dir: str | Path,
     *,
+    exec_prefix: list[str] | None = None,
+    target_arch: str | None = None,
     base_env: dict[str, str] | None = None,
     matrix: list[tuple[str, dict[str, str], str]] | None = None,
     timeout: float = 60.0,
 ) -> BisectResult:
-    """Sweep DYNAREC=0 -> STRONGMEM=2 -> SAFEFLAGS=2 -> BIGBLOCK=0 to isolate DynaRec bugs."""
+    """Sweep DYNAREC=0 -> STRONGMEM=2 -> SAFEFLAGS=2 (-> NATIVEFLAGS=0 on RV64/LA64) -> BIGBLOCK=0."""
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
-    steps = matrix if matrix is not None else DEFAULT_BISECT_MATRIX
+    steps = matrix if matrix is not None else default_bisect_matrix_for_arch(target_arch)
     entries: list[BisectEntry] = []
 
     for idx, (label, overrides, desc) in enumerate(steps, start=1):
@@ -104,7 +123,7 @@ def bisect_dynarec_flags(
         timed_out = False
         try:
             proc = subprocess.run(
-                [str(box64_bin), *target_cmd],
+                [*(exec_prefix or []), str(box64_bin), *target_cmd],
                 env=env,
                 capture_output=True,
                 text=True,

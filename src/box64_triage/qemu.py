@@ -1,0 +1,317 @@
+# SPDX-License-Identifier: MIT
+"""Cross-architecture toolchain metadata, QEMU-user resolution, and RV64 CPU profiles."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+import shutil
+import subprocess
+
+from .builder import detect_host_arch
+
+
+@dataclass(frozen=True)
+class CrossArchSpec:
+    """Toolchain, QEMU-user, and sysroot metadata for a Box64 target architecture."""
+
+    arch: str
+    cmake_processor: str
+    cross_compiler: str
+    qemu_candidates: tuple[str, ...]
+    sysroot_candidates: tuple[str, ...]
+
+
+CROSS_ARCH_SPECS: dict[str, CrossArchSpec] = {
+    "arm64": CrossArchSpec(
+        arch="arm64",
+        cmake_processor="aarch64",
+        cross_compiler="aarch64-linux-gnu-gcc",
+        qemu_candidates=("qemu-aarch64", "qemu-aarch64-static"),
+        sysroot_candidates=("/usr/aarch64-linux-gnu",),
+    ),
+    "rv64": CrossArchSpec(
+        arch="rv64",
+        cmake_processor="riscv64",
+        cross_compiler="riscv64-linux-gnu-gcc",
+        qemu_candidates=("qemu-riscv64", "qemu-riscv64-static"),
+        sysroot_candidates=("/usr/riscv64-linux-gnu",),
+    ),
+    "la64": CrossArchSpec(
+        arch="la64",
+        cmake_processor="loongarch64",
+        cross_compiler="loongarch64-linux-gnu-gcc",
+        qemu_candidates=("qemu-loongarch64", "qemu-loongarch64-static"),
+        sysroot_candidates=("/usr/loongarch64-linux-gnu",),
+    ),
+    "ppc64le": CrossArchSpec(
+        arch="ppc64le",
+        cmake_processor="ppc64le",
+        cross_compiler="powerpc64le-linux-gnu-gcc",
+        qemu_candidates=("qemu-ppc64le", "qemu-ppc64le-static"),
+        sysroot_candidates=("/usr/powerpc64le-linux-gnu",),
+    ),
+}
+
+
+@dataclass(frozen=True)
+class Rv64CpuProfile:
+    """Named QEMU -cpu preset for deterministic RV64 extension testing."""
+
+    name: str
+    cpu_spec: str
+    description: str
+    vlen: int | None
+    extensions: tuple[str, ...]
+
+
+# Curated RV64 presets spanning scalar RV64GC, RVV VLEN=128/256, Zba/Zbb/Zbs, Zfa, and Zacas.
+RV64_CPU_PROFILES: dict[str, Rv64CpuProfile] = {
+    "rv64gc": Rv64CpuProfile(
+        name="rv64gc",
+        cpu_spec="rv64,v=false,zba=false,zbb=false,zbs=false,zfa=false",
+        description="Scalar RV64GC baseline (no vector, bitmanip, or Zfa)",
+        vlen=None,
+        extensions=(),
+    ),
+    "rvv128": Rv64CpuProfile(
+        name="rvv128",
+        cpu_spec="rv64,v=true,vext_spec=v1.0,vlen=128,zba=true,zbb=true,zbs=true",
+        description="RVV 1.0 VLEN=128 + Zba/Zbb/Zbs (no Zfa)",
+        vlen=128,
+        extensions=("v", "zba", "zbb", "zbs"),
+    ),
+    "rvv256": Rv64CpuProfile(
+        name="rvv256",
+        cpu_spec="rv64,v=true,vext_spec=v1.0,vlen=256,zba=true,zbb=true,zbs=true",
+        description="RVV 1.0 VLEN=256 + Zba/Zbb/Zbs (no Zfa)",
+        vlen=256,
+        extensions=("v", "zba", "zbb", "zbs"),
+    ),
+    "rvv128-zfa": Rv64CpuProfile(
+        name="rvv128-zfa",
+        cpu_spec="rv64,v=true,vext_spec=v1.0,vlen=128,zba=true,zbb=true,zbs=true,zfa=true",
+        description="RVV 1.0 VLEN=128 + Zba/Zbb/Zbs + Zfa",
+        vlen=128,
+        extensions=("v", "zba", "zbb", "zbs", "zfa"),
+    ),
+    "rvv256-zfa": Rv64CpuProfile(
+        name="rvv256-zfa",
+        cpu_spec="rv64,v=true,vext_spec=v1.0,vlen=256,zba=true,zbb=true,zbs=true,zfa=true",
+        description="RVV 1.0 VLEN=256 + Zba/Zbb/Zbs + Zfa (default RV64 profile)",
+        vlen=256,
+        extensions=("v", "zba", "zbb", "zbs", "zfa"),
+    ),
+    "rvv128-zacas": Rv64CpuProfile(
+        name="rvv128-zacas",
+        cpu_spec="rv64,v=true,vext_spec=v1.0,vlen=128,zba=true,zbb=true,zbs=true,zfa=true,zacas=true",
+        description="RVV 1.0 VLEN=128 + Zba/Zbb/Zbs + Zfa + Zacas (requires QEMU >= 9.0)",
+        vlen=128,
+        extensions=("v", "zba", "zbb", "zbs", "zfa", "zacas"),
+    ),
+    "rvv256-zacas": Rv64CpuProfile(
+        name="rvv256-zacas",
+        cpu_spec="rv64,v=true,vext_spec=v1.0,vlen=256,zba=true,zbb=true,zbs=true,zfa=true,zacas=true",
+        description="RVV 1.0 VLEN=256 + Zba/Zbb/Zbs + Zfa + Zacas (requires QEMU >= 9.0)",
+        vlen=256,
+        extensions=("v", "zba", "zbb", "zbs", "zfa", "zacas"),
+    ),
+    "max-v128": Rv64CpuProfile(
+        name="max-v128",
+        cpu_spec="max,vlen=128",
+        description="QEMU max RV64 CPU with VLEN=128",
+        vlen=128,
+        extensions=("max",),
+    ),
+    "max-v256": Rv64CpuProfile(
+        name="max-v256",
+        cpu_spec="max,vlen=256",
+        description="QEMU max RV64 CPU with VLEN=256",
+        vlen=256,
+        extensions=("max",),
+    ),
+}
+
+DEFAULT_RV64_PROFILE = "rvv256-zfa"
+
+
+def probe_qemu_cpu_spec(qemu_bin: str, cpu_spec: str) -> tuple[bool, str, str | None]:
+    """Check whether qemu_bin accepts cpu_spec; auto-fall back zacas=true -> x-zacas=true for QEMU 9.0."""
+    candidates = [cpu_spec]
+    if "zacas=true" in cpu_spec and "x-zacas=true" not in cpu_spec:
+        candidates.append(cpu_spec.replace("zacas=true", "x-zacas=true"))
+
+    last_err = ""
+    for cand in candidates:
+        try:
+            proc = subprocess.run(
+                [qemu_bin, "-cpu", cand, "/bin/true"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+            )
+            output = (proc.stderr or "") + (proc.stdout or "")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, cpu_spec, str(exc)
+
+        if "can't apply global" in output or "Property '" in output or "unable to find CPU model" in output:
+            last_err = output.strip().splitlines()[0] if output.strip() else "Unsupported QEMU CPU property"
+            continue
+        return True, cand, None
+
+    return False, cpu_spec, last_err or f"QEMU rejected -cpu {cpu_spec}"
+
+
+def resolve_rv64_cpu_spec(
+    *,
+    qemu_cpu: str | None = None,
+    rv64_profile: str | None = None,
+    qemu_bin: str | None = None,
+    probe: bool = False,
+) -> tuple[str, str | None]:
+    """Resolve an RV64 QEMU -cpu string from explicit --qemu-cpu or named --rv64-profile."""
+    if qemu_cpu:
+        spec = RV64_CPU_PROFILES[qemu_cpu].cpu_spec if qemu_cpu in RV64_CPU_PROFILES else qemu_cpu
+    else:
+        prof_name = rv64_profile or DEFAULT_RV64_PROFILE
+        if prof_name not in RV64_CPU_PROFILES:
+            raise ValueError(
+                f"Unknown RV64 profile {prof_name!r}; choose from {sorted(RV64_CPU_PROFILES)}"
+            )
+        spec = RV64_CPU_PROFILES[prof_name].cpu_spec
+
+    if probe and qemu_bin:
+        ok, resolved, err = probe_qemu_cpu_spec(qemu_bin, spec)
+        if not ok:
+            return spec, err
+        return resolved, None
+    return spec, None
+
+
+ELF_MACHINE_TO_ARCH: dict[int, str] = {
+    62: "x86_64",
+    183: "arm64",
+    243: "rv64",
+    258: "la64",
+    21: "ppc64le",
+}
+
+
+def detect_elf_arch(binary_path: str | Path) -> str | None:
+    """Inspect an ELF header's e_machine field; return Box64 arch name or None if not an ELF."""
+    try:
+        with open(binary_path, "rb") as fh:
+            hdr = fh.read(20)
+    except OSError:
+        return None
+    if len(hdr) < 20 or hdr[:4] != b"\x7fELF":
+        return None
+    endian = "<" if hdr[5] == 1 else ">"
+    e_machine = int.from_bytes(hdr[18:20], "little" if endian == "<" else "big")
+    return ELF_MACHINE_TO_ARCH.get(e_machine)
+
+
+def resolve_qemu_prefix(
+    target_arch: str,
+    *,
+    box64_bin: str | Path | None = None,
+    host_arch: str | None = None,
+    use_qemu: bool = True,
+    qemu_bin: str | None = None,
+    qemu_cpu: str | None = None,
+    rv64_profile: str | None = None,
+    sysroot: str | None = None,
+    probe_cpu: bool = False,
+) -> list[str]:
+    """Return the QEMU-user command prefix needed to execute a target_arch Box64 binary."""
+    cur_host = host_arch or detect_host_arch()
+    if not use_qemu or target_arch == cur_host or target_arch == "x86_64":
+        return []
+
+    explicit_qemu_opts = any(x is not None for x in (qemu_bin, qemu_cpu, rv64_profile, sysroot))
+    if box64_bin is not None and not explicit_qemu_opts:
+        elf_arch = detect_elf_arch(box64_bin)
+        # Do not wrap native ELFs or non-ELF wrapper scripts unless QEMU options were explicitly passed.
+        if elf_arch is None or elf_arch == cur_host:
+            return []
+
+    spec = CROSS_ARCH_SPECS.get(target_arch)
+    if spec is None:
+        return []
+
+    resolved_qemu = qemu_bin
+    if not resolved_qemu:
+        for cand in spec.qemu_candidates:
+            found = shutil.which(cand)
+            if found:
+                resolved_qemu = found
+                break
+    if not resolved_qemu:
+        raise FileNotFoundError(
+            f"No QEMU user-mode binary found for arch={target_arch!r} "
+            f"(tried {', '.join(spec.qemu_candidates)}). "
+            "Install qemu-user or pass --qemu / --no-qemu."
+        )
+
+    prefix = [resolved_qemu]
+    resolved_cpu = qemu_cpu
+    if target_arch == "rv64":
+        resolved_cpu, probe_err = resolve_rv64_cpu_spec(
+            qemu_cpu=qemu_cpu,
+            rv64_profile=rv64_profile,
+            qemu_bin=resolved_qemu,
+            probe=probe_cpu,
+        )
+        if probe_err:
+            raise ValueError(f"QEMU rejected RV64 CPU configuration: {probe_err}")
+    if resolved_cpu:
+        prefix.extend(["-cpu", resolved_cpu])
+
+    resolved_sysroot = sysroot
+    if resolved_sysroot is None:
+        for cand in spec.sysroot_candidates:
+            if Path(cand).is_dir():
+                resolved_sysroot = cand
+                break
+    if resolved_sysroot:
+        prefix.extend(["-L", resolved_sysroot])
+
+    return prefix
+
+
+def probe_all_rv64_profiles(qemu_bin: str | None = None) -> dict[str, object]:
+    """Probe all built-in RV64 CPU profiles against the installed qemu-riscv64 binary."""
+    qbin = qemu_bin or shutil.which("qemu-riscv64") or shutil.which("qemu-riscv64-static")
+    version_line = None
+    if qbin:
+        try:
+            vproc = subprocess.run([qbin, "--version"], capture_output=True, text=True, timeout=5.0)
+            if vproc.stdout.strip():
+                version_line = vproc.stdout.strip().splitlines()[0]
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    results: list[dict[str, object]] = []
+    for name, prof in RV64_CPU_PROFILES.items():
+        if qbin:
+            ok, resolved_spec, err = probe_qemu_cpu_spec(qbin, prof.cpu_spec)
+        else:
+            ok, resolved_spec, err = False, prof.cpu_spec, "qemu-riscv64 not found on PATH"
+        results.append(
+            {
+                "name": name,
+                "supported": ok,
+                "vlen": prof.vlen,
+                "extensions": list(prof.extensions),
+                "cpu_spec": resolved_spec,
+                "description": prof.description,
+                "error": err,
+            }
+        )
+
+    return {
+        "qemu_bin": qbin,
+        "qemu_version": version_line,
+        "default_profile": DEFAULT_RV64_PROFILE,
+        "profiles": results,
+    }

@@ -18,6 +18,7 @@ from .classifier import (
     capture_baseline,
     decode_x86_prefix_and_opcode,
 )
+from .qemu import resolve_qemu_prefix
 
 _RE_SOLVED_LINE = re.compile(
     r"^(?P<comment>//)?(?P<macro>GO(?:W?(?:SM|[2DMS])?)|DATA[BMVR]?)\(\s*(?P<sym>[^,\s)]+)\s*,(?P<rest>.*)\)$"
@@ -549,8 +550,11 @@ def run_triage_pipeline(
     auto_apply: bool = False,
     build_dir: str | Path | None = None,
     skip_bisect: bool = False,
+    qemu_bin: str | None = None,
     qemu_cpu: str | None = None,
     rv64_profile: str | None = None,
+    sysroot: str | None = None,
+    no_qemu: bool = False,
     nativeflags: int | None = None,
 ) -> TriageBundle:
     """Run the full Phase 2 + Phase 3 automated RCA state machine."""
@@ -558,10 +562,22 @@ def run_triage_pipeline(
 
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
+
+    exec_prefix = resolve_qemu_prefix(
+        target_arch,
+        box64_bin=box64_bin,
+        qemu_bin=qemu_bin,
+        qemu_cpu=qemu_cpu,
+        rv64_profile=rv64_profile,
+        sysroot=sysroot,
+        use_qemu=not no_qemu,
+    )
+
     repro = " ".join(
         [
             "BOX64_LOG=1",
             "BOX64_SHOWSEGV=1",
+            *(shlex.quote(a) for a in exec_prefix),
             shlex.quote(str(box64_bin)),
             *(shlex.quote(a) for a in target_cmd),
         ]
@@ -573,6 +589,7 @@ def run_triage_pipeline(
         target_cmd,
         out_path,
         extra_env=extra_env,
+        exec_prefix=exec_prefix or None,
         timeout=timeout,
     )
     cls = baseline.classification
@@ -610,6 +627,8 @@ def run_triage_pipeline(
             target_cmd,
             out_path / "bisect",
             base_env=extra_env,
+            exec_prefix=exec_prefix or None,
+            target_arch=target_arch,
             timeout=timeout,
         )
 
