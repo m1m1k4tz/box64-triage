@@ -111,7 +111,7 @@ box64-triage --help
 ## Box32 Support
 - **`build --box32` / `--box32-binfmt`**: Appends `-DBOX32=ON` (and `-DBOX32_BINFMT=ON` on native builds only, forced `OFF` on cross-compiles), isolates the default build directory to `*_box32`, and warns early if a target architecture (such as `ppc64le`) lacks Box32 DynaRec tables.
 - **Automatic `ELFCLASS32` (`EM_386`) guest triage**: `run` tags `rca_report.json`/`rca_report.md` with `"guest_arch": "i386"`, `"mode": "box32"`, verifies the Box64 binary includes Box32 support, auto-sets `BOX64_LD_LIBRARY_PATH=<repo>/x86lib` when unset, extracts 32-bit `EIP` / `EAX`–`EDI` registers, routes 32-bit `MAP_32BIT` / `>0xc0000000` exhaustion to `route_d_box32_mmap_exhaustion`, and adds `BOX64_DYNAREC_ALIGNED_ATOMICS=1` to Step 2 bisection.
-- **Box32 wrapper routing (`src/wrapped32/`)**: `wrapper-flow` passes `--bits 32` for Box32 logs, resolves headers under `src/wrapped32/`, and flags 32-to-64 ABI-sensitive signatures (`**`, `long`, `size_t`, `time_t`, structs) as `complex` (`GOM`/`DATAM`) instead of trivial `GO` stubs.
+- **Box32 wrapper routing (`src/wrapped32/`) & `-32` fallback solving**: `wrapper-flow` passes `--bits 32` for Box32 logs, resolves headers under `src/wrapped32/`, runs `wrapperhelper -32` in `/tmp/` (falling back automatically to a minimal stdlib header if `example-libc.h` fails to parse due to missing optional deps like `event.h`), emits an explicit ABI review note when `--arch rv64`/`la64`/`ppc64le` is passed, and flags 32-to-64 ABI-sensitive signatures (`**`, `long`, `size_t`, `time_t`, structs) as `complex` (`GOM`/`DATAM`) instead of trivial `GO` stubs.
 - **`ab --box32` / `--m32` & `--box32-preset`**: Forwards `--m32` to `box64-dynarec-oracle` and includes built-in presets for `x87_fpu`, `tls_gs`, and `flags32`.
 
 ## Use Cases for Maintainers
@@ -121,6 +121,12 @@ box64-triage --help
 - **Separate wrapper gaps from DynaRec bugs quickly**: When a game or app crashes with `Symbol ... not found` or `Cannot dlopen`, `wrapper-flow` identifies the host `.so`, checks whether the symbol is missing or commented out (`//GO`), stages stubs in `/tmp/`, and flags complex wrappers (`GOM`/`DATAM`, callbacks, struct conversions) that need human review—without modifying your checkout.
 - **Regression-test PRs locally**: Build baseline and candidate commits out-of-tree with `box64-triage build` (`Ninja` + `mold` + `ccache` at `-O1 -g1`) and run `box64-triage ab --box64 <base> --box64-b <pr>` to confirm a fix resolves the failing instruction without introducing regressions or unexpected codegen diffs.
 - **Fast Wine / WoW64 repro loops**: Use `box64-triage wine-env` to spin up a throwaway CoW overlay prefix with a warm `wineserver`, avoiding cold-boot overhead when iterating on Windows game reports.
+
+### 32-bit (Box32) Specific
+- **Triage legacy 32-bit Linux & non-WoW64 Wine games automatically**: `box64-triage run` detects `ELFCLASS32` / `EM_386` binaries, verifies the target `box64` has Box32 compiled in, auto-injects `BOX64_LD_LIBRARY_PATH=<repo>/x86lib`, and parses 32-bit `EIP` / `EAX`–`EDI` registers from `BOX64_SHOWSEGV=1` logs.
+- **Avoid misclassifying 32-bit `MAP_32BIT` / `>0xc0000000` exhaustion as DynaRec bugs**: Address-space failures (like `#4951`'s `box_mmap` upper-limit issues) route directly to `route_d_box32_mmap_exhaustion`, while Step 2 bisection adds `BOX64_DYNAREC_ALIGNED_ATOMICS=1` to catch unaligned `LOCK` prefixes in 32-bit games.
+- **Automate `src/wrapped32/` stub triage safely without upstream changes**: `wrapper-flow --bits 32` (with `--arch rv64` when targeting RISC-V) stages merged headers in `/tmp/`, solves via `wrapperhelper -32` with an automatic stdlib fallback header when `event.h` isn't installed, and flags `**`, `long`, `size_t`, `time_t`, and `struct` signatures as `complex` (`GOM`/`DATAM`) so naive `GO` stubs can't silently corrupt 32-to-64 calls.
+- **Smoke-test Box32 edge cases with `ab --box32-preset`**: Quickly exercise `x87_fpu`, `tls_gs`, and `flags32` (`pushfd`/`popfd`) snippets across 32-bit Box32 builds.
 
 ### RISC-V (RV64) Specific
 - **Review and iterate on RV64 PRs without physical boards**: `box64-triage build --arch rv64` cross-compiles cleanly with `riscv64-linux-gnu-gcc` (preserving `-O1 -g1`), and `box64-triage run --arch rv64` auto-detects the ELF `e_machine` header and wraps it under `qemu-riscv64`.
