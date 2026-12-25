@@ -189,12 +189,35 @@ def resolve_rv64_cpu_spec(
 
 
 ELF_MACHINE_TO_ARCH: dict[int, str] = {
+    3: "i386",
     62: "x86_64",
     183: "arm64",
     243: "rv64",
     258: "la64",
     21: "ppc64le",
 }
+
+
+@dataclass(frozen=True)
+class GuestElfInfo:
+    """Guest binary ELF class and Box32/Box64 mode metadata."""
+
+    path: str
+    elf_class: int | None  # 1=ELFCLASS32, 2=ELFCLASS64
+    e_machine: int | None  # 3=EM_386, 62=EM_X86_64
+    guest_arch: str  # "i386", "x86_64", or "unknown"
+    mode: str  # "box32" or "box64"
+    is_32bit: bool
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "path": self.path,
+            "elf_class": self.elf_class,
+            "e_machine": self.e_machine,
+            "guest_arch": self.guest_arch,
+            "mode": self.mode,
+            "is_32bit": self.is_32bit,
+        }
 
 
 def detect_elf_arch(binary_path: str | Path) -> str | None:
@@ -209,6 +232,67 @@ def detect_elf_arch(binary_path: str | Path) -> str | None:
     endian = "<" if hdr[5] == 1 else ">"
     e_machine = int.from_bytes(hdr[18:20], "little" if endian == "<" else "big")
     return ELF_MACHINE_TO_ARCH.get(e_machine)
+
+
+def inspect_guest_elf(binary_path: str | Path) -> GuestElfInfo:
+    """Inspect a guest binary's ELF EI_CLASS and e_machine to detect Box32 (i386) vs Box64 (x86_64)."""
+    p = str(binary_path)
+    try:
+        with open(binary_path, "rb") as fh:
+            hdr = fh.read(20)
+    except OSError:
+        return GuestElfInfo(p, None, None, "unknown", "box64", False)
+    if len(hdr) < 20 or hdr[:4] != b"\x7fELF":
+        return GuestElfInfo(p, None, None, "unknown", "box64", False)
+    elf_class = hdr[4]  # 1 = ELFCLASS32, 2 = ELFCLASS64
+    endian = "<" if hdr[5] == 1 else ">"
+    e_machine = int.from_bytes(hdr[18:20], "little" if endian == "<" else "big")
+    if elf_class == 1 and e_machine == 3:
+        return GuestElfInfo(p, elf_class, e_machine, "i386", "box32", True)
+    if elf_class == 2 and e_machine == 62:
+        return GuestElfInfo(p, elf_class, e_machine, "x86_64", "box64", False)
+    arch = ELF_MACHINE_TO_ARCH.get(e_machine, "unknown")
+    return GuestElfInfo(p, elf_class, e_machine, arch, "box32" if elf_class == 1 else "box64", elf_class == 1)
+
+
+def check_box64_box32_support(
+    box64_bin: str | Path,
+    *,
+    exec_prefix: list[str] | None = None,
+) -> tuple[bool | None, str]:
+    """Check whether box64_bin was compiled with Box32 support (via --version banner or binary strings).
+
+    Returns (True/False/None, detail). None means non-ELF script / indeterminate.
+    """
+    p = Path(box64_bin)
+    if not p.is_file():
+        return None, f"Box64 binary not found at {p}"
+
+    # Fast check: inspect binary bytes for Box32 markers if it's an ELF
+    try:
+        with open(p, "rb") as fh:
+            magic = fh.read(4)
+        if magic == b"\x7fELF":
+            data = p.read_bytes()
+            if b"with Box32" in data or b"my32_mmap" in data or b"BOX32" in data:
+                return True, "Box32 support detected in Box64 binary"
+            # Fall back to --version check before concluding False
+            cmd = [*(exec_prefix or []), str(p), "--version"]
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5.0)
+                out = (proc.stdout or "") + (proc.stderr or "")
+                if "box32" in out.lower():
+                    return True, f"Box32 support detected in --version banner: {out.strip().splitlines()[0][:120]}"
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            return False, (
+                f"{p} does not appear to be compiled with -DBOX32=ON "
+                "(rebuild with `box64-triage build --box32`)."
+            )
+    except OSError:
+        return None, f"Could not inspect {p}"
+
+    return None, "Non-ELF wrapper script; skipping static Box32 binary check"
 
 
 def resolve_qemu_prefix(

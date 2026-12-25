@@ -27,6 +27,9 @@ ARCH_CROSS_COMPILERS: dict[str, tuple[str, ...]] = {
     "ppc64le": ("powerpc64le-linux-gnu-gcc",),
 }
 
+# Architectures with Box32 DynaRec tables in Box64 (ppc64le currently lacks Box32 DynaRec).
+BOX32_DYNAREC_ARCHES: frozenset[str] = frozenset({"x86_64", "arm64", "rv64", "la64"})
+
 
 @dataclass(frozen=True)
 class BuildResult:
@@ -44,6 +47,8 @@ class BuildResult:
     build_seconds: float
     returncode: int
     c_compiler: str | None = None
+    box32: bool = False
+    warnings: list[str] = ()  # type: ignore[assignment]
     stderr_tail: str = ""
 
     def to_dict(self) -> dict[str, object]:
@@ -53,6 +58,7 @@ class BuildResult:
             "box64_bin": self.box64_bin,
             "arch": self.arch,
             "c_compiler": self.c_compiler,
+            "box32": self.box32,
             "used_ninja": self.used_ninja,
             "used_mold": self.used_mold,
             "used_ccache": self.used_ccache,
@@ -60,6 +66,7 @@ class BuildResult:
             "configure_seconds": round(self.configure_seconds, 3),
             "build_seconds": round(self.build_seconds, 3),
             "returncode": self.returncode,
+            "warnings": list(self.warnings),
         }
 
 
@@ -96,6 +103,54 @@ def detect_cross_compiler(
     return None
 
 
+def validate_box32_support(
+    box64_repo: str | Path,
+    target_arch: str,
+    *,
+    is_cross: bool = False,
+) -> list[str]:
+    """Validate whether target_arch and the Box64 checkout support Box32 builds; return warnings."""
+    warnings: list[str] = []
+    repo = Path(box64_repo)
+
+    if target_arch not in BOX32_DYNAREC_ARCHES:
+        warnings.append(
+            f"Target arch {target_arch!r} lacks Box32 DynaRec tables in Box64; "
+            "32-bit guests may fall back to interpreter or fail to configure with -DBOX32=ON."
+        )
+
+    cmake_lists = repo / "CMakeLists.txt"
+    if cmake_lists.is_file():
+        text = cmake_lists.read_text(encoding="utf-8", errors="replace")
+        if "option(BOX32" not in text and "BOX32" not in text:
+            warnings.append(f"CMakeLists.txt at {cmake_lists} does not appear to define a BOX32 option.")
+    if target_arch in ("arm64", "rv64", "la64", "ppc64le"):
+        dyn_dir = repo / "src" / "dynarec" / target_arch
+        if dyn_dir.is_dir():
+            # Check for Box32 helper/pass references in the arch backend
+            has_box32_ref = any(
+                "BOX32" in p.read_text(encoding="utf-8", errors="replace")
+                for p in list(dyn_dir.glob("dynarec_*_helper.c"))[:2]
+            )
+            if not has_box32_ref and target_arch not in BOX32_DYNAREC_ARCHES:
+                warnings.append(f"No BOX32 DynaRec helper references found under {dyn_dir}.")
+    if is_cross and target_arch != "x86_64":
+        if not detect_cross_compiler(target_arch):
+            warnings.append(
+                f"No cross-compiler found on PATH for arch={target_arch!r} "
+                f"(tried {', '.join(ARCH_CROSS_COMPILERS.get(target_arch, ()))})."
+            )
+    return warnings
+
+
+def default_build_dir(*, box32: bool = False, arch: str | None = None) -> str:
+    """Return default out-of-tree build directory so 64-bit and Box32 builds never clobber each other."""
+    suffix = "_box32" if box32 else ""
+    if arch and arch != detect_host_arch():
+        return f"/tmp/box64-build-{arch}{suffix}"
+    return f"/tmp/box64-build-agent{suffix}"
+
+
 def build_cmake_command(
     box64_repo: str | Path,
     build_dir: str | Path,
@@ -106,6 +161,8 @@ def build_cmake_command(
     use_ninja: bool = True,
     use_mold: bool = True,
     use_ccache: bool = True,
+    box32: bool = False,
+    box32_binfmt: bool = False,
     extra_cmake_args: list[str] | None = None,
 ) -> tuple[list[str], bool, bool, bool]:
     """Construct the fast incremental agent CMake configure command."""
@@ -115,8 +172,10 @@ def build_cmake_command(
             f"Unsupported arch {target_arch!r}; expected one of {sorted(ARCH_CMAKE_FLAGS)}"
         )
 
+    is_cross = target_arch != detect_host_arch()
     has_ninja = use_ninja and shutil.which("ninja") is not None
-    has_mold = use_mold and shutil.which("mold") is not None
+    # Disable mold when cross-compiling (breaks cross-gcc CMake compiler checks)
+    has_mold = (not is_cross) and use_mold and shutil.which("mold") is not None
     has_ccache = use_ccache and shutil.which("ccache") is not None
     resolved_cc = detect_cross_compiler(target_arch, c_compiler=c_compiler)
 
@@ -124,6 +183,12 @@ def build_cmake_command(
     if has_ninja:
         cmd.extend(["-G", "Ninja"])
     cmd.extend(ARCH_CMAKE_FLAGS[target_arch])
+    if box32:
+        cmd.append("-DBOX32=ON")
+        if box32_binfmt and not is_cross:
+            cmd.append("-DBOX32_BINFMT=ON")
+        elif is_cross:
+            cmd.append("-DBOX32_BINFMT=OFF")
     if resolved_cc:
         cmd.append(f"-DCMAKE_C_COMPILER={resolved_cc}")
     cmd.append(f"-DCMAKE_C_FLAGS={c_flags}")
@@ -146,26 +211,34 @@ def build_cmake_command(
 
 def configure_and_build_agent(
     box64_repo: str | Path,
-    build_dir: str | Path,
+    build_dir: str | Path | None = None,
     *,
     arch: str | None = None,
     c_compiler: str | None = None,
     c_flags: str = "-O1 -g1",
     jobs: int | None = None,
     reconfigure: bool = False,
+    box32: bool = False,
+    box32_binfmt: bool = False,
     extra_cmake_args: list[str] | None = None,
 ) -> BuildResult:
     """Configure (if needed) and build Box64 with the fast agent profile."""
     repo = Path(box64_repo).resolve()
-    bdir = Path(build_dir).resolve()
     target_arch = arch or detect_host_arch()
+    eff_build_dir = build_dir if build_dir is not None else default_build_dir(box32=box32, arch=target_arch)
+    bdir = Path(eff_build_dir).resolve()
+    is_cross = target_arch != detect_host_arch()
     resolved_cc = detect_cross_compiler(target_arch, c_compiler=c_compiler)
+    warnings = validate_box32_support(repo, target_arch, is_cross=is_cross) if box32 else []
+
     cmd, has_ninja, has_mold, has_ccache = build_cmake_command(
         repo,
         bdir,
         arch=target_arch,
         c_compiler=resolved_cc,
         c_flags=c_flags,
+        box32=box32,
+        box32_binfmt=box32_binfmt,
         extra_cmake_args=extra_cmake_args,
     )
 
@@ -189,6 +262,8 @@ def configure_and_build_agent(
                 build_seconds=0.0,
                 returncode=proc.returncode,
                 c_compiler=resolved_cc,
+                box32=box32,
+                warnings=warnings,
                 stderr_tail=tail,
             )
 
@@ -212,6 +287,8 @@ def configure_and_build_agent(
         build_seconds=build_sec,
         returncode=bproc.returncode,
         c_compiler=resolved_cc,
+        box32=box32,
+        warnings=warnings,
         stderr_tail=tail,
     )
 
