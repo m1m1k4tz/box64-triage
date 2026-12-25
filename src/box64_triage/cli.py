@@ -150,13 +150,19 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_rv64_profiles(args: argparse.Namespace) -> int:
-    rows = probe_all_rv64_profiles(qemu_bin=args.qemu)
+    data = probe_all_rv64_profiles(qemu_bin=args.qemu)
     if args.format == "json":
-        sys.stdout.write(json.dumps({"profiles": rows}, indent=2) + "\n")
+        sys.stdout.write(json.dumps(data, indent=2) + "\n")
     else:
-        for row in rows:
+        qbin = data.get("qemu_bin") or "none"
+        qver = data.get("qemu_version")
+        if qver:
+            sys.stdout.write(f"QEMU: {qbin} ({qver})\n")
+        profiles = data.get("profiles") or []
+        for row in profiles:
+            assert isinstance(row, dict)
             status = "OK" if row["supported"] else f"UNSUPPORTED ({row['error']})"
-            sys.stdout.write(f"{row['name']:14s} [{status}] {row['effective_cpu_spec']}\n")
+            sys.stdout.write(f"{row['name']:14s} [{status}] {row['cpu_spec']}\n")
     return 0
 
 

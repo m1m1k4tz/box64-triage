@@ -4,12 +4,15 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
-_SRC = Path(__file__).resolve().parent.parent / "src"
-if str(_SRC) not in sys.path:
-    sys.path.insert(0, str(_SRC))
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+sys.path = [p for p in sys.path if os.path.abspath(p or ".") != _SCRIPT_DIR]
+_SRC = str(Path(__file__).resolve().parent.parent / "src")
+if _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
 
 from box64_triage.cli import main  # noqa: E402
 

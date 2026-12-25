@@ -34,7 +34,7 @@ CROSS_ARCH_SPECS: dict[str, CrossArchSpec] = {
         arch="rv64",
         cmake_processor="riscv64",
         cross_compiler="riscv64-linux-gnu-gcc",
-        qemu_candidates=("qemu-riscv64", "qemu-riscv64-static"),
+        qemu_candidates=("qemu-riscv64-static", "qemu-riscv64"),
         sysroot_candidates=("/usr/riscv64-linux-gnu",),
     ),
     "la64": CrossArchSpec(
@@ -134,6 +134,33 @@ RV64_CPU_PROFILES: dict[str, Rv64CpuProfile] = {
 
 DEFAULT_RV64_PROFILE = "rvv256-zfa"
 
+# Bidirectional mapping between box64-triage hyphenated names and box64-dynarec-oracle underscored names.
+TRIAGE_TO_ORACLE_RV64_PROFILE: dict[str, str] = {
+    "rv64gc": "scalar",
+    "rvv128": "vlen128",
+    "rvv256": "vlen256",
+    "rvv128-zfa": "vlen128_zfa",
+    "rvv256-zfa": "vlen256_zfa",
+    "rvv128-zacas": "vlen128_zfa_zacas",
+    "rvv256-zacas": "vlen256_zfa_zacas",
+}
+ORACLE_TO_TRIAGE_RV64_PROFILE: dict[str, str] = {
+    v: k for k, v in TRIAGE_TO_ORACLE_RV64_PROFILE.items()
+}
+
+
+def map_rv64_profile_for_oracle(profile_name: str) -> tuple[str | None, str | None]:
+    """Translate a box64-triage or oracle RV64 profile name to (oracle_profile, fallback_qemu_cpu).
+
+    Returns (oracle_profile_name, None) when directly supported by box64-dynarec-oracle,
+    or (None, qemu_cpu_spec) for triage-only profiles such as max-v128/max-v256.
+    """
+    if profile_name in TRIAGE_TO_ORACLE_RV64_PROFILE:
+        return TRIAGE_TO_ORACLE_RV64_PROFILE[profile_name], None
+    if profile_name in RV64_CPU_PROFILES:
+        return None, RV64_CPU_PROFILES[profile_name].cpu_spec
+    return profile_name, None
+
 
 def probe_qemu_cpu_spec(qemu_bin: str, cpu_spec: str) -> tuple[bool, str, str | None]:
     """Check whether qemu_bin accepts cpu_spec; auto-fall back zacas=true -> x-zacas=true for QEMU 9.0."""
@@ -171,12 +198,14 @@ def resolve_rv64_cpu_spec(
 ) -> tuple[str, str | None]:
     """Resolve an RV64 QEMU -cpu string from explicit --qemu-cpu or named --rv64-profile."""
     if qemu_cpu:
-        spec = RV64_CPU_PROFILES[qemu_cpu].cpu_spec if qemu_cpu in RV64_CPU_PROFILES else qemu_cpu
+        alias = ORACLE_TO_TRIAGE_RV64_PROFILE.get(qemu_cpu, qemu_cpu)
+        spec = RV64_CPU_PROFILES[alias].cpu_spec if alias in RV64_CPU_PROFILES else qemu_cpu
     else:
-        prof_name = rv64_profile or DEFAULT_RV64_PROFILE
+        raw_name = rv64_profile or DEFAULT_RV64_PROFILE
+        prof_name = ORACLE_TO_TRIAGE_RV64_PROFILE.get(raw_name, raw_name)
         if prof_name not in RV64_CPU_PROFILES:
             raise ValueError(
-                f"Unknown RV64 profile {prof_name!r}; choose from {sorted(RV64_CPU_PROFILES)}"
+                f"Unknown RV64 profile {raw_name!r}; choose from {sorted(RV64_CPU_PROFILES)}"
             )
         spec = RV64_CPU_PROFILES[prof_name].cpu_spec
 
@@ -365,7 +394,13 @@ def resolve_qemu_prefix(
 
 def probe_all_rv64_profiles(qemu_bin: str | None = None) -> dict[str, object]:
     """Probe all built-in RV64 CPU profiles against the installed qemu-riscv64 binary."""
-    qbin = qemu_bin or shutil.which("qemu-riscv64") or shutil.which("qemu-riscv64-static")
+    qbin = qemu_bin
+    if not qbin:
+        for cand in CROSS_ARCH_SPECS["rv64"].qemu_candidates:
+            found = shutil.which(cand)
+            if found:
+                qbin = found
+                break
     version_line = None
     if qbin:
         try:

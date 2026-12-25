@@ -18,7 +18,12 @@ from .classifier import (
     capture_baseline,
     decode_x86_prefix_and_opcode,
 )
-from .qemu import check_box64_box32_support, inspect_guest_elf, resolve_qemu_prefix
+from .qemu import (
+    check_box64_box32_support,
+    inspect_guest_elf,
+    map_rv64_profile_for_oracle,
+    resolve_qemu_prefix,
+)
 
 _RE_SOLVED_LINE = re.compile(
     r"^(?P<comment>//)?(?P<macro>GO(?:W?(?:SM|[2DMS])?)|DATA[BMVR]?)\(\s*(?P<sym>[^,\s)]+)\s*,(?P<rest>.*)\)$"
@@ -643,7 +648,11 @@ def run_dynarec_pipeline(
             if qemu_cpu:
                 ocmd.extend(["--qemu-cpu", qemu_cpu])
             elif rv64_profile:
-                ocmd.extend(["--rv64-profile", rv64_profile])
+                oracle_prof, fallback_cpu = map_rv64_profile_for_oracle(rv64_profile)
+                if oracle_prof:
+                    ocmd.extend(["--rv64-profile", oracle_prof])
+                elif fallback_cpu:
+                    ocmd.extend(["--qemu-cpu", fallback_cpu])
             if nativeflags is not None:
                 ocmd.extend(["--nativeflags", str(nativeflags)])
             oproc = subprocess.run(ocmd, capture_output=True, text=True, timeout=60)
@@ -927,9 +936,21 @@ def run_ab_pipeline(
     if qemu_cpu:
         cmd.extend(["--qemu-cpu", qemu_cpu])
     if rv64_profile:
-        cmd.extend(["--rv64-profile", rv64_profile])
+        oracle_prof, fallback_cpu = map_rv64_profile_for_oracle(rv64_profile)
+        if oracle_prof:
+            cmd.extend(["--rv64-profile", oracle_prof])
+        elif fallback_cpu and not qemu_cpu:
+            cmd.extend(["--qemu-cpu", fallback_cpu])
     if rv64_profiles:
-        cmd.extend(["--rv64-profiles", rv64_profiles])
+        if rv64_profiles.strip().lower() in ("default", "all"):
+            cmd.extend(["--rv64-profiles", rv64_profiles])
+        else:
+            mapped_list = [
+                map_rv64_profile_for_oracle(p.strip())[0] or p.strip()
+                for p in rv64_profiles.split(",")
+                if p.strip()
+            ]
+            cmd.extend(["--rv64-profiles", ",".join(mapped_list)])
     if nativeflags is not None:
         cmd.extend(["--nativeflags", str(nativeflags)])
     if no_dynarec_test:
