@@ -47,6 +47,19 @@ class TestBenchParsersAndUnit(unittest.TestCase):
         custom = resolve_micro_kernels("alu_flags_loop, sse_fma_vec, alu_flags_loop")
         self.assertEqual([k.name for k in custom], ["alu_flags_loop", "sse_fma_vec"])
 
+        rvv_opt = resolve_micro_kernels("vex128_fma_loop,sse41_dppd_loop,vex128_vlen128_hazards")
+        self.assertEqual(
+            [k.name for k in rvv_opt],
+            ["vex128_fma_loop", "sse41_dppd_loop", "vex128_vlen128_hazards"],
+        )
+        self.assertEqual(rvv_opt[0].scratch_reg, "rdi")
+        self.assertTrue(rvv_opt[0].seed_avx)
+
+        from box64_triage.qemu import map_rv64_profile_for_oracle
+
+        self.assertEqual(map_rv64_profile_for_oracle("rvv128-zvbb"), ("vlen128_zvbb", None))
+        self.assertEqual(map_rv64_profile_for_oracle("rvv256-zvbb"), ("vlen256_zvbb", None))
+
         with self.assertRaises(ValueError):
             resolve_micro_kernels("no_such_kernel")
 
