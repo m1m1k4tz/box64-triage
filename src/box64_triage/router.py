@@ -901,6 +901,7 @@ def run_ab_pipeline(
     compare_native: bool = False,
     ignore_mxcsr_flags: bool = False,
     scratch_reg: str | None = None,
+    jobs: int | None = None,
     tools_root: str | Path | None = None,
     timeout: float = 120.0,
 ) -> tuple[int, dict[str, object]]:
@@ -971,6 +972,8 @@ def run_ab_pipeline(
         cmd.append("--ignore-mxcsr-flags")
     if scratch_reg:
         cmd.extend(["--scratch-reg", scratch_reg])
+    if jobs is not None:
+        cmd.extend(["--jobs", str(jobs)])
 
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     if proc.stdout.strip():

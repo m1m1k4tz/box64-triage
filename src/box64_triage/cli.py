@@ -9,6 +9,12 @@ import os
 from pathlib import Path
 import sys
 
+from .bench import (
+    MICRO_KERNELS,
+    render_bench_markdown,
+    run_macro_bench,
+    run_micro_bench,
+)
 from .builder import configure_and_build_agent, default_build_dir, generate_warm_wine_script
 from .qemu import probe_all_rv64_profiles
 from .report import render_rca_markdown, write_rca_bundle
@@ -198,6 +204,7 @@ def _cmd_ab(args: argparse.Namespace) -> int:
         compare_native=args.compare_native,
         ignore_mxcsr_flags=args.ignore_mxcsr_flags,
         scratch_reg=args.scratch_reg,
+        jobs=args.jobs,
         tools_root=args.tools_root,
         timeout=args.timeout,
     )
@@ -206,6 +213,83 @@ def _cmd_ab(args: argparse.Namespace) -> int:
     else:
         sys.stdout.write(json.dumps(payload, indent=2) + "\n")
     return rc
+
+
+def _cmd_bench(args: argparse.Namespace) -> int:
+    if args.list_kernels:
+        kernels_out = [k.to_dict() for k in MICRO_KERNELS.values()]
+        if args.format == "json":
+            sys.stdout.write(json.dumps({"mode": "list_kernels", "kernels": kernels_out}, indent=2) + "\n")
+        else:
+            for k in MICRO_KERNELS.values():
+                tag = "default" if k.default else "opt-in"
+                m32_tag = " [box32]" if k.m32 else ""
+                sys.stdout.write(f"{k.name:20s} [{k.category:8s}] ({tag}{m32_tag}) {k.description}\n")
+        return 0
+
+    target_cmd = list(args.cmd)
+    if target_cmd and target_cmd[0] == "--":
+        target_cmd = target_cmd[1:]
+
+    box64_bin = args.box64
+    if not box64_bin:
+        cand = Path(args.build_dir) / "box64"
+        box64_bin = str(cand) if cand.is_file() else "box64"
+
+    if target_cmd:
+        extra_env = _parse_kv_env(args.env)
+        report = run_macro_bench(
+            box64_bin,
+            target_cmd,
+            box64_b=args.box64_b,
+            arch=args.arch,
+            box64_repo=args.box64_repo,
+            qemu_bin=args.qemu,
+            qemu_cpu=args.qemu_cpu,
+            rv64_profile=args.rv64_profile,
+            sysroot=args.sysroot,
+            no_qemu=args.no_qemu,
+            qemu_plugin=args.qemu_plugin,
+            use_perf=args.perf,
+            runs=args.runs,
+            warmup=args.warmup,
+            profile_pass=not args.no_profile_pass,
+            extra_env=extra_env,
+            timeout=args.timeout,
+        )
+    else:
+        report = run_micro_bench(
+            arch=args.arch,
+            box64_bin=box64_bin,
+            box64_b=args.box64_b,
+            kernels_spec=args.kernels or "default",
+            include_box32=args.box32,
+            rv64_profile=args.rv64_profile,
+            rv64_profiles=args.rv64_profiles,
+            qemu_cpu=args.qemu_cpu,
+            nativeflags=args.nativeflags,
+            no_dynarec_test=args.no_dynarec_test,
+            compare_native=not args.no_compare_native,
+            ignore_mxcsr_flags=not args.strict_mxcsr_flags,
+            jobs=args.jobs,
+            tools_root=args.tools_root,
+            timeout=args.timeout,
+        )
+
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    if args.format == "json":
+        if args.compact:
+            sys.stdout.write(json.dumps(report, separators=(",", ":")) + "\n")
+        else:
+            sys.stdout.write(json.dumps(report, indent=2) + "\n")
+    else:
+        sys.stdout.write(render_bench_markdown(report))
+
+    return 0 if report.get("status") == "pass" else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -374,9 +458,67 @@ def build_parser() -> argparse.ArgumentParser:
     p_ab.add_argument("--compare-native", action="store_true")
     p_ab.add_argument("--ignore-mxcsr-flags", action="store_true")
     p_ab.add_argument("--scratch-reg", default=None)
+    p_ab.add_argument("-j", "--jobs", type=int, default=None, help="Parallel worker threads forwarded to box64-dynarec-oracle.")
     p_ab.add_argument("--timeout", type=float, default=120.0)
     p_ab.add_argument("--compact", action="store_true")
     p_ab.set_defaults(func=_cmd_ab)
+
+    # bench (Standalone runtime & codegen profiler / A/B benchmark harness)
+    p_bench = sub.add_parser(
+        "bench",
+        help=(
+            "Run curated micro-kernel codegen/A-B benchmarks (default) or profile a real guest "
+            "binary after '--' (BOX64_DYNAREC_MISSING, block stats, wall-clock median, optional QEMU/perf)."
+        ),
+    )
+    p_bench.add_argument(
+        "--list-kernels",
+        action="store_true",
+        help="List all built-in micro-kernels and exit.",
+    )
+    p_bench.add_argument(
+        "--kernels",
+        default=None,
+        help="Micro-kernel selection ('default', 'all', or comma-separated kernel names).",
+    )
+    p_bench.add_argument(
+        "--box32",
+        action="store_true",
+        help="Include Box32 32-bit micro-kernels when using --kernels default.",
+    )
+    p_bench.add_argument("--arch", default="rv64", choices=("rv64", "arm64", "la64", "ppc64le", "x86_64"))
+    p_bench.add_argument("--box64", default=None, help="Primary Box64 binary (A).")
+    p_bench.add_argument("--box64-b", default=None, help="Optional candidate Box64 binary (B) for A/B comparison.")
+    p_bench.add_argument("--build-dir", default="/tmp/box64-build-rv64", help="Fallback build dir for --box64.")
+    p_bench.add_argument(
+        "--box64-repo",
+        default=os.environ.get("BOX64_REPO"),
+        help="Optional Box64 checkout (used to auto-locate x86lib/ for Box32 macro guests).",
+    )
+    p_bench.add_argument("--tools-root", default=None, help="Directory containing sibling box64-* repos.")
+    p_bench.add_argument("--qemu", default=None, help="Explicit QEMU user-mode binary for cross-arch macro runs.")
+    p_bench.add_argument("--qemu-cpu", default=None, help="Explicit QEMU -cpu string.")
+    p_bench.add_argument("--rv64-profile", default=None, help="Single named RV64 CPU profile (e.g. vlen256_zfa).")
+    p_bench.add_argument("--rv64-profiles", default=None, help="Multi-profile sweep for micro-kernels.")
+    p_bench.add_argument("--sysroot", default=None, help="Target sysroot passed to QEMU -L.")
+    p_bench.add_argument("--no-qemu", action="store_true", help="Disable automatic QEMU wrapping.")
+    p_bench.add_argument("--qemu-plugin", default=None, help="Path to QEMU TCG instruction-counting plugin (libinsn.so).")
+    p_bench.add_argument("--perf", action="store_true", help="Collect bare-metal `perf stat` counters on timed macro runs.")
+    p_bench.add_argument("--runs", type=int, default=3, help="Number of timed macro runs per binary (default: 3).")
+    p_bench.add_argument("--warmup", type=int, default=1, help="Number of untimed warmup macro runs (default: 1).")
+    p_bench.add_argument("--no-profile-pass", action="store_true", help="Skip BOX64_DYNAREC_MISSING/LOG profiling pass on macro runs.")
+    p_bench.add_argument("--nativeflags", type=int, choices=(0, 1), default=None, help="BOX64_DYNAREC_NATIVEFLAGS for micro-kernels.")
+    p_bench.add_argument("--no-dynarec-test", action="store_true", help="Disable BOX64_DYNAREC_TEST on micro-kernels.")
+    p_bench.add_argument("--no-compare-native", action="store_true", help="Disable native x86_64 comparison on micro-kernels.")
+    p_bench.add_argument("--strict-mxcsr-flags", action="store_true", help="Do not ignore sticky MXCSR exception bits on micro-kernels.")
+    p_bench.add_argument("-j", "--jobs", type=int, default=None, help="Parallel worker threads forwarded to box64-dynarec-oracle.")
+    p_bench.add_argument("--env", action="append", default=[], help="Extra KEY=VAL env override for macro runs (repeatable).")
+    p_bench.add_argument("--timeout", type=float, default=120.0, help="Per-invocation timeout in seconds (default: 120).")
+    p_bench.add_argument("--format", choices=("markdown", "json"), default="markdown")
+    p_bench.add_argument("--compact", action="store_true", help="Emit single-line JSON when --format json.")
+    p_bench.add_argument("-o", "--out", default=None, help="Optional path to save the full structured JSON report.")
+    p_bench.add_argument("cmd", nargs=argparse.REMAINDER, help="Optional macro guest command after '--'.")
+    p_bench.set_defaults(func=_cmd_bench)
 
     return parser
 
