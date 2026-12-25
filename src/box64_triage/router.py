@@ -18,12 +18,28 @@ from .classifier import (
     capture_baseline,
     decode_x86_prefix_and_opcode,
 )
-from .qemu import resolve_qemu_prefix
+from .qemu import check_box64_box32_support, inspect_guest_elf, resolve_qemu_prefix
 
 _RE_SOLVED_LINE = re.compile(
     r"^(?P<comment>//)?(?P<macro>GO(?:W?(?:SM|[2DMS])?)|DATA[BMVR]?)\(\s*(?P<sym>[^,\s)]+)\s*,(?P<rest>.*)\)$"
 )
 _TRIVIAL_MACROS = frozenset({"GO", "GOW", "DATA", "DATAV"})
+# Box32 32-to-64 signature tokens or C decl keywords that require manual GOM/DATAM conversion
+_BOX32_COMPLEX_SIG_CHARS = frozenset({"l", "L", "r", "b", "B", "h", "H", "K", "D", "S", "t", "E"})
+_RE_BOX32_COMPLEX_DECL = re.compile(
+    r"(?:\*\s*\*|\blong\b|\bsize_t\b|\bssize_t\b|\btime_t\b|\boff_t\b|\bstruct\s+\w+|\btimespec\b|\btimeval\b|\bstat\b)"
+)
+_RE_LOG_IS_32BIT = re.compile(
+    r"(?:PltResolver32:|wrapped32|Box32|Using\s+native\(wrapped\)\s+\S+32|x86pc=|EIP:0x)",
+    re.IGNORECASE,
+)
+
+# Built-in 32-bit Box32 regression presets for `box64-triage ab --box32-preset ...`
+BOX32_AB_PRESETS: dict[str, tuple[str, str]] = {
+    "x87_fpu": ("fld1; fldpi; faddp st(1), st(0); fstp dword ptr [esp-4]", "x87 FPU stack push/add/pop"),
+    "tls_gs": ("mov eax, dword ptr gs:[0x0]", "Segmented GS: TLS linear-address read"),
+    "flags32": ("add eax, ebx; pushfd; pop ecx", "32-bit EFLAGS materialize via pushfd/pop"),
+}
 
 
 @dataclass(frozen=True)
@@ -104,9 +120,12 @@ class DynarecPipelineResult:
 class TriageBundle:
     """Complete structured output from the box64-triage state machine."""
 
-    route: str  # "passed", "route_a_wrapper_gap", "route_b_dynarec_bug", "route_c_interpreter_or_guest"
+    route: str  # "passed", "route_a_wrapper_gap", "route_b_dynarec_bug", "route_c_interpreter_or_guest", "route_d_box32_mmap_exhaustion"
     repro_command: str
     baseline: BaselineCapture
+    guest_arch: str = "x86_64"
+    mode: str = "box64"
+    notes: list[str] = field(default_factory=list)
     bisect: BisectResult | None = None
     wrapper_result: WrapperPipelineResult | None = None
     dynarec_result: DynarecPipelineResult | None = None
@@ -116,6 +135,9 @@ class TriageBundle:
     def to_dict(self) -> dict[str, object]:
         return {
             "route": self.route,
+            "guest_arch": self.guest_arch,
+            "mode": self.mode,
+            "notes": self.notes,
             "repro_command": self.repro_command,
             "baseline": self.baseline.to_dict(),
             "bisect": self.bisect.to_dict() if self.bisect else None,
@@ -195,11 +217,33 @@ def _extract_c_declaration_hint(support_header: Path, symbol: str) -> str | None
     return None
 
 
+def resolve_box32_private_header(box64_repo: Path, private_header: str) -> str:
+    """Map a 64-bit src/wrapped/ path to its src/wrapped32/ Box32 counterpart when present."""
+    p = Path(private_header)
+    if "wrapped32" in p.parts:
+        return str(p)
+    wrapped32_dir = box64_repo / "src" / "wrapped32"
+    if not wrapped32_dir.is_dir():
+        return str(p)
+    # Try exact basename (e.g. wrappedlibc_private.h) and *32_private.h variant
+    cand_exact = wrapped32_dir / p.name
+    if cand_exact.is_file():
+        return str(cand_exact)
+    if p.name.endswith("_private.h") and not p.name.endswith("32_private.h"):
+        stem = p.name[: -len("_private.h")]
+        cand_32 = wrapped32_dir / f"{stem}32_private.h"
+        if cand_32.is_file():
+            return str(cand_32)
+    return str(cand_exact)
+
+
 def classify_solved_wrapper_line(
     symbol: str,
     solved_line: str | None,
     *,
     fallback_status: str,
+    is_32bit: bool = False,
+    declaration_hint: str | None = None,
 ) -> tuple[str, str]:
     """Classify a wrapperhelper output line into ('trivial' | 'complex', reason)."""
     if not solved_line:
@@ -217,6 +261,27 @@ def classify_solved_wrapper_line(
     rest = m.group("rest").strip()
     if commented or not rest:
         return ("complex", f"wrapperhelper kept {macro} commented (likely callback, struct alignment, or missing decl)")
+
+    if is_32bit:
+        # In Box32, sizeof(long), sizeof(size_t), sizeof(time_t), and sizeof(void*) differ
+        # between i386 guest and LP64 host — flag ** / long / size_t / time_t / structs as complex.
+        if declaration_hint and _RE_BOX32_COMPLEX_DECL.search(declaration_hint):
+            return (
+                "complex",
+                f"Box32 32-to-64 ABI mismatch risk in C declaration ({declaration_hint[:90]}); "
+                "requires GOM/DATAM or verified converter rather than naive GO stub",
+            )
+        sig_tokens = rest.split("//", 1)[0].strip()
+        # Strip leading calling-convention marker (e.g. 'iFp' -> 'ip' after return type + F)
+        body = sig_tokens[2:] if len(sig_tokens) >= 2 and sig_tokens[1] in ("F", "E") else sig_tokens
+        ret_ch = sig_tokens[0] if sig_tokens else ""
+        bad_chars = [ch for ch in (ret_ch + body) if ch in _BOX32_COMPLEX_SIG_CHARS]
+        if bad_chars:
+            return (
+                "complex",
+                f"Box32 signature '{sig_tokens}' contains 32-to-64 sensitive tokens ({''.join(sorted(set(bad_chars)))}); "
+                "requires GOM/DATAM or struct/pointer conversion",
+            )
 
     if macro in _TRIVIAL_MACROS and "E" not in rest and "!" not in rest and '"' not in rest:
         return ("trivial", f"wrapperhelper solved primitive {macro}({symbol}, {rest})")
@@ -243,6 +308,16 @@ def run_wrapper_pipeline(
     out_path.mkdir(parents=True, exist_ok=True)
     repo = Path(box64_repo).resolve()
 
+    # Auto-detect 32-bit Box32 stderr logs if bits was not explicitly specified
+    eff_bits = bits
+    if eff_bits is None:
+        try:
+            log_text = Path(stderr_log).read_text(encoding="utf-8", errors="replace")
+            if _RE_LOG_IS_32BIT.search(log_text):
+                eff_bits = 32
+        except OSError:
+            pass
+
     wdiff_cmd = discover_tool(
         "box64-wrapper-diff",
         "scripts/box64_wrapper_diff.py",
@@ -264,8 +339,8 @@ def run_wrapper_pipeline(
         "--format",
         "json",
     ]
-    if bits in (32, 64):
-        cmd.extend(["--bits", str(bits)])
+    if eff_bits in (32, 64):
+        cmd.extend(["--bits", str(eff_bits)])
     for d in so_search_dirs or []:
         cmd.extend(["--so-search-dir", str(d)])
 
@@ -275,8 +350,13 @@ def run_wrapper_pipeline(
             log_triage={"error": proc.stderr.strip() or f"box64-wrapper-diff exited {proc.returncode}"},
         )
     triage_json = json.loads(proc.stdout)
+    is_32bit = bool(eff_bits == 32 or triage_json.get("log", {}).get("is_32bit"))
 
     resolved_matches = triage_json.get("resolved_matches", [])
+    if is_32bit:
+        for m in resolved_matches:
+            if m.get("private_header"):
+                m["private_header"] = resolve_box32_private_header(repo, str(m["private_header"]))
     merged_headers: dict[str, str] = {}
     notes: list[str] = []
 
@@ -356,8 +436,14 @@ def run_wrapper_pipeline(
         elf_sym = m.get("elf_symbol") or {}
         stub = elf_sym.get("stub", f"//GO({sym}, ")
         solved_line = solved_by_sym.get(sym)
-        cls, reason = classify_solved_wrapper_line(sym, solved_line, fallback_status=m["status"])
-        decl_hint = _extract_c_declaration_hint(sup_path, sym) if (cls == "complex" and sup_path) else None
+        decl_hint = _extract_c_declaration_hint(sup_path, sym) if sup_path else None
+        cls, reason = classify_solved_wrapper_line(
+            sym,
+            solved_line,
+            fallback_status=m["status"],
+            is_32bit=is_32bit,
+            declaration_hint=decl_hint,
+        )
         candidates.append(
             WrapperCandidate(
                 symbol=sym,
@@ -368,7 +454,7 @@ def run_wrapper_pipeline(
                 reason=reason,
                 stub=stub,
                 solved_line=solved_line,
-                declaration_hint=decl_hint,
+                declaration_hint=decl_hint if cls == "complex" else None,
             )
         )
 
@@ -562,6 +648,7 @@ def run_triage_pipeline(
 
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
+    bundle_notes: list[str] = []
 
     exec_prefix = resolve_qemu_prefix(
         target_arch,
@@ -573,10 +660,31 @@ def run_triage_pipeline(
         use_qemu=not no_qemu,
     )
 
+    # Inspect guest binary ELF header for ELFCLASS32 / EM_386 (Box32)
+    guest_info = inspect_guest_elf(target_cmd[0]) if target_cmd else inspect_guest_elf("")
+    is_box32 = guest_info.is_32bit
+    guest_arch = guest_info.guest_arch if guest_info.guest_arch != "unknown" else "x86_64"
+    mode = "box32" if is_box32 else "box64"
+
+    eff_env: dict[str, str] = dict(extra_env or {})
+    if is_box32:
+        has_box32, box32_detail = check_box64_box32_support(box64_bin, exec_prefix=exec_prefix or None)
+        if has_box32 is False:
+            bundle_notes.append(f"Box32 binary check failed: {box32_detail}")
+        elif has_box32 is True:
+            bundle_notes.append(box32_detail)
+
+        if box64_repo and "BOX64_LD_LIBRARY_PATH" not in eff_env and not os.environ.get("BOX64_LD_LIBRARY_PATH"):
+            x86lib_dir = Path(box64_repo).resolve() / "x86lib"
+            if x86lib_dir.is_dir():
+                eff_env["BOX64_LD_LIBRARY_PATH"] = str(x86lib_dir)
+                bundle_notes.append(f"Auto-set BOX64_LD_LIBRARY_PATH={x86lib_dir} for ELFCLASS32 guest")
+
     repro = " ".join(
         [
             "BOX64_LOG=1",
             "BOX64_SHOWSEGV=1",
+            *(f"{k}={shlex.quote(v)}" for k, v in eff_env.items()),
             *(shlex.quote(a) for a in exec_prefix),
             shlex.quote(str(box64_bin)),
             *(shlex.quote(a) for a in target_cmd),
@@ -588,14 +696,42 @@ def run_triage_pipeline(
         box64_bin,
         target_cmd,
         out_path,
-        extra_env=extra_env,
+        extra_env=eff_env or None,
         exec_prefix=exec_prefix or None,
         timeout=timeout,
     )
     cls = baseline.classification
 
+    # If the log itself indicates Box32 (e.g. non-ELF wrapper script invoking i386 binary), upgrade mode
+    if not is_box32 and (cls.faulting_eip is not None or cls.mmap_32bit_exhaustion):
+        is_box32 = True
+        guest_arch = "i386"
+        mode = "box32"
+
     if cls.signal_kind == "passed":
-        return TriageBundle(route="passed", repro_command=repro, baseline=baseline)
+        return TriageBundle(
+            route="passed",
+            repro_command=repro,
+            baseline=baseline,
+            guest_arch=guest_arch,
+            mode=mode,
+            notes=bundle_notes,
+        )
+
+    # Route D: Box32 32-bit address-space / MAP_32BIT mmap exhaustion (do not misclassify as DynaRec op bug)
+    if cls.signal_kind == "mmap_32bit_exhaustion":
+        bundle_notes.append(
+            "Detected 32-bit address-space / MAP_32BIT mmap exhaustion (>0xc0000000 or non-32bit pointer); "
+            "skipping DynaRec instruction classification."
+        )
+        return TriageBundle(
+            route="route_d_box32_mmap_exhaustion",
+            repro_command=repro,
+            baseline=baseline,
+            guest_arch=guest_arch,
+            mode=mode,
+            notes=bundle_notes,
+        )
 
     # Route A: Wrapper Gap (missing symbols or dlopen failure)
     if cls.signal_kind == "wrapper_gap":
@@ -607,6 +743,7 @@ def run_triage_pipeline(
                 out_path / "wrapper_triage",
                 tools_root=tools_root,
                 support_header=support_header,
+                bits=32 if is_box32 else None,
                 auto_apply=auto_apply,
                 build_dir=build_dir,
                 repro_box64=box64_bin,
@@ -616,6 +753,9 @@ def run_triage_pipeline(
             route="route_a_wrapper_gap",
             repro_command=repro,
             baseline=baseline,
+            guest_arch=guest_arch,
+            mode=mode,
+            notes=bundle_notes,
             wrapper_result=wrapper_res,
         )
 
@@ -626,9 +766,10 @@ def run_triage_pipeline(
             box64_bin,
             target_cmd,
             out_path / "bisect",
-            base_env=extra_env,
+            base_env=eff_env or None,
             exec_prefix=exec_prefix or None,
             target_arch=target_arch,
+            is_box32=is_box32,
             timeout=timeout,
         )
 
@@ -649,11 +790,14 @@ def run_triage_pipeline(
             route="route_b_dynarec_bug",
             repro_command=repro,
             baseline=baseline,
+            guest_arch=guest_arch,
+            mode=mode,
+            notes=bundle_notes,
             bisect=bisect_res,
             dynarec_result=dyn_res,
         )
 
-    # Route C: Fails even under interpreter (or bisection skipped) — still run opcode lookup if RIP bytes exist
+    # Route C: Fails even under interpreter (or bisection skipped) — still run opcode lookup if RIP/EIP bytes exist
     dyn_res = None
     if cls.faulting_opcode_hex and box64_repo:
         dyn_res = run_dynarec_pipeline(
@@ -669,6 +813,9 @@ def run_triage_pipeline(
         route="route_c_interpreter_or_guest",
         repro_command=repro,
         baseline=baseline,
+        guest_arch=guest_arch,
+        mode=mode,
+        notes=bundle_notes,
         bisect=bisect_res,
         dynarec_result=dyn_res,
     )
@@ -681,6 +828,7 @@ def run_ab_pipeline(
     box64_b: str | Path | None = None,
     asm: str | None = None,
     hex_bytes: str | None = None,
+    box32: bool = False,
     rv64_profile: str | None = None,
     rv64_profiles: str | None = None,
     qemu_cpu: str | None = None,
@@ -698,7 +846,7 @@ def run_ab_pipeline(
     tools_root: str | Path | None = None,
     timeout: float = 120.0,
 ) -> tuple[int, dict[str, object]]:
-    """Invoke box64-dynarec-oracle in RV64/ARM64 A/B or #3527 cosim harness mode."""
+    """Invoke box64-dynarec-oracle in RV64/ARM64 A/B, Box32 (--m32), or #3527 cosim harness mode."""
     oracle_cmd = discover_tool(
         "box64-dynarec-oracle",
         "scripts/agent_verify_inst.py",
@@ -719,6 +867,8 @@ def run_ab_pipeline(
         "--box64",
         str(box64_bin),
     ]
+    if box32:
+        cmd.append("--m32")
     if box64_b:
         cmd.extend(["--box64-b", str(box64_b)])
     if asm:

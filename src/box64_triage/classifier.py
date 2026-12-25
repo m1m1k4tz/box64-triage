@@ -12,11 +12,13 @@ import time
 
 _RE_SIG_HEADER = re.compile(
     r"(?P<tid>\d+)\|(?P<sig>SIGSEGV|SIGILL|SIGBUS|SIGABRT|SIGFPE)\s+@(?P<host_pc>0x[0-9a-fA-F]+)"
-    r".*?x64pc=(?P<x64_pc>0x[0-9a-fA-F]+)(?:/\"(?P<sym>[^\"]*)\")?"
-    r"(?:,\s*rsp=(?P<rsp>0x[0-9a-fA-F]+))?"
+    r".*?(?P<pc_kind>x64pc|x86pc|eip)=(?P<x64_pc>0x[0-9a-fA-F]+)(?:/\"(?P<sym>[^\"]*)\")?"
+    r"(?:,\s*(?:rsp|esp)=(?P<rsp>0x[0-9a-fA-F]+))?"
     r"(?:.*?\bfor accessing\s+(?P<fault_addr>0x[0-9a-fA-F]+|\(nil\)))?"
 )
-_RE_REG = re.compile(r"\b(R(?:AX|CX|DX|BX|SP|BP|SI|DI|8|9|10|11|12|13|14|15)):(0x[0-9a-fA-F]+)")
+_RE_REG = re.compile(
+    r"\b([RE](?:AX|CX|DX|BX|SP|BP|SI|DI|IP)|R(?:8|9|10|11|12|13|14|15)):(0x[0-9a-fA-F]+)"
+)
 _RE_X64_HEX = re.compile(
     r"(?:x64opcode|x86opcode)=((?:[0-9A-Fa-f]{2}\s+){2,15}[0-9A-Fa-f]{2})"
 )
@@ -32,17 +34,28 @@ _RE_WRAPPER_SYM = re.compile(
 _RE_DLOPEN_FAIL = re.compile(r'(?:Cannot dlopen\("([^"]+)"|Error loading needed lib\s+(\S+))')
 _RE_NATIVE_WRAPPED = re.compile(r"Using native\(wrapped\)\s+(\S+)")
 _RE_UNIMPL_OPCODE = re.compile(r"(?:Unimplemented Opcode|Illegal instruction)", re.IGNORECASE)
+_RE_MMAP_32BIT_EXHAUSTION = re.compile(
+    r"(?:"
+    r"Warning,\s*pointer\s+0x[0-9a-fA-F]+\s+is\s+not\s+a\s+32bits?\s+value|"
+    r"MAP_32BIT.*?(?:MAP_FAILED|ENOMEM|failed)|"
+    r"(?:mmap|box_mmap|my32_mmap(?:64)?).*?(?:0xc0000000|0xffffffff|32-?bit.*?(?:exhaust|fail|out of|above|range))|"
+    r"(?:Not enough|Cannot allocate|Failed to allocate).*?32-?bits?.*?(?:memory|address|block)|"
+    r"find31bitBlockNearHint.*?NULL"
+    r")",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
 class CrashClassification:
     """Deterministic classification extracted from a Box64 stderr log."""
 
-    signal_kind: str  # "passed", "wrapper_gap", "crash_signal", "exit_error", "timeout"
+    signal_kind: str  # "passed", "wrapper_gap", "mmap_32bit_exhaustion", "crash_signal", "exit_error", "timeout"
     returncode: int
     timed_out: bool = False
     crash_signal: str | None = None
     faulting_rip: str | None = None
+    faulting_eip: str | None = None
     faulting_symbol: str | None = None
     fault_addr: str | None = None
     faulting_opcode_hex: str | None = None
@@ -52,15 +65,18 @@ class CrashClassification:
     dlopen_failures: list[str] = field(default_factory=list)
     native_wrapped_libs: list[str] = field(default_factory=list)
     unimplemented_opcode: bool = False
+    mmap_32bit_exhaustion: bool = False
+    mmap_32bit_notes: list[str] = field(default_factory=list)
     tail_lines: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        out: dict[str, object] = {
             "signal_kind": self.signal_kind,
             "returncode": self.returncode,
             "timed_out": self.timed_out,
             "crash_signal": self.crash_signal,
             "faulting_rip": self.faulting_rip,
+            "faulting_eip": self.faulting_eip,
             "faulting_symbol": self.faulting_symbol,
             "fault_addr": self.fault_addr,
             "faulting_opcode_hex": self.faulting_opcode_hex,
@@ -70,7 +86,10 @@ class CrashClassification:
             "dlopen_failures": self.dlopen_failures,
             "native_wrapped_libs": self.native_wrapped_libs,
             "unimplemented_opcode": self.unimplemented_opcode,
+            "mmap_32bit_exhaustion": self.mmap_32bit_exhaustion,
+            "mmap_32bit_notes": self.mmap_32bit_notes,
         }
+        return out
 
 
 @dataclass(frozen=True)
@@ -180,12 +199,14 @@ def classify_log(
     native_libs: list[str] = []
     crash_signal: str | None = None
     faulting_rip: str | None = None
+    faulting_eip: str | None = None
     faulting_symbol: str | None = None
     fault_addr: str | None = None
     opcode_hex: str | None = None
     opcode_text: str | None = None
     registers: dict[str, str] = {}
     unimpl = False
+    mmap_32bit_notes: list[str] = []
 
     for line in lines:
         if m := _RE_NATIVE_WRAPPED.search(line):
@@ -205,12 +226,20 @@ def classify_log(
 
         if m := _RE_SIG_HEADER.search(line):
             crash_signal = m.group("sig")
-            faulting_rip = m.group("x64_pc")
+            pc_kind = m.group("pc_kind")
+            pc_val = m.group("x64_pc")
+            if pc_kind in ("x86pc", "eip"):
+                faulting_eip = pc_val
+            else:
+                faulting_rip = pc_val
             faulting_symbol = m.group("sym") or None
             fault_addr = m.group("fault_addr")
 
         for reg_m in _RE_REG.finditer(line):
-            registers[reg_m.group(1)] = reg_m.group(2)
+            reg_name = reg_m.group(1)
+            registers[reg_name] = reg_m.group(2)
+            if reg_name == "EIP" and faulting_eip is None:
+                faulting_eip = reg_m.group(2)
 
         if m := _RE_X64_HEX.search(line):
             opcode_hex = " ".join(m.group(1).split())
@@ -222,12 +251,25 @@ def classify_log(
         if _RE_UNIMPL_OPCODE.search(line):
             unimpl = True
 
+        if _RE_MMAP_32BIT_EXHAUSTION.search(line):
+            stripped = line.strip()[:200]
+            if stripped and stripped not in mmap_32bit_notes:
+                mmap_32bit_notes.append(stripped)
+
+    # If a 32-bit register dump was captured alongside an x64pc header, mirror to faulting_eip
+    if faulting_eip is None and faulting_rip is not None and any(k.startswith("E") for k in registers):
+        faulting_eip = faulting_rip
+
+    mmap_32bit_exhaustion = bool(mmap_32bit_notes)
+
     if timed_out:
         signal_kind = "timeout"
     elif returncode == 0 and not missing_symbols and not crash_signal:
         signal_kind = "passed"
     elif missing_symbols or dlopen_failures:
         signal_kind = "wrapper_gap"
+    elif mmap_32bit_exhaustion and not unimpl:
+        signal_kind = "mmap_32bit_exhaustion"
     elif crash_signal or returncode < 0 or returncode in (132, 134, 135, 136, 139):
         signal_kind = "crash_signal"
         if crash_signal is None and returncode < 0:
@@ -244,6 +286,7 @@ def classify_log(
         timed_out=timed_out,
         crash_signal=crash_signal,
         faulting_rip=faulting_rip,
+        faulting_eip=faulting_eip,
         faulting_symbol=faulting_symbol,
         fault_addr=fault_addr,
         faulting_opcode_hex=opcode_hex,
@@ -253,6 +296,8 @@ def classify_log(
         dlopen_failures=dlopen_failures,
         native_wrapped_libs=native_libs,
         unimplemented_opcode=unimpl,
+        mmap_32bit_exhaustion=mmap_32bit_exhaustion,
+        mmap_32bit_notes=mmap_32bit_notes,
         tail_lines=tail_lines,
     )
 

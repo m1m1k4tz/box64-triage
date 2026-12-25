@@ -19,16 +19,27 @@ def render_rca_markdown(bundle: TriageBundle, *, max_chars: int = MAX_REPORT_CHA
         "# Box64 Triage RCA Report",
         "",
         f"- **Route:** `{bundle.route}`",
+        f"- **Guest Arch / Mode:** `{bundle.guest_arch}` (`{bundle.mode}`)",
         f"- **Signal / Kind:** `{cls.signal_kind}` (exit code `{cls.returncode}`"
         + (f", signal `{cls.crash_signal}`" if cls.crash_signal else "")
         + ")",
         f"- **Reproducer:** `{bundle.repro_command}`",
         f"- **Baseline Logs:** `{bundle.baseline.stderr_log}`",
     ]
+    for note in bundle.notes:
+        lines.append(f"- **Note:** {note}")
 
-    if cls.faulting_rip or cls.faulting_opcode_hex or cls.faulting_opcode_text:
+    if cls.mmap_32bit_exhaustion:
+        lines.extend(["", "## Box32 Address-Space / `mmap` Exhaustion", ""])
+        for mnote in cls.mmap_32bit_notes[:8]:
+            lines.append(f"- `{mnote}`")
+
+    if cls.faulting_eip or cls.faulting_rip or cls.faulting_opcode_hex or cls.faulting_opcode_text:
         lines.extend(["", "## Faulting Location & Registers", ""])
-        if cls.faulting_rip:
+        if cls.faulting_eip:
+            sym_note = f" (`{cls.faulting_symbol}`)" if cls.faulting_symbol else ""
+            lines.append(f"- **Faulting EIP:** `{cls.faulting_eip}`{sym_note}")
+        elif cls.faulting_rip:
             sym_note = f" (`{cls.faulting_symbol}`)" if cls.faulting_symbol else ""
             lines.append(f"- **Faulting RIP:** `{cls.faulting_rip}`{sym_note}")
         if cls.fault_addr:

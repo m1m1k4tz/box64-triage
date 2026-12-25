@@ -64,6 +64,8 @@ class BisectResult:
 def _infer_dynarec_subsystem(masking_flags: list[str]) -> str:
     if not masking_flags:
         return "interpreter_or_guest_bug"
+    if "ALIGNED_ATOMICS=1" in masking_flags:
+        return "unaligned_atomics_box32"
     if "STRONGMEM=2" in masking_flags:
         return "memory_ordering_strongmem"
     if "SAFEFLAGS=2" in masking_flags:
@@ -77,12 +79,25 @@ def _infer_dynarec_subsystem(masking_flags: list[str]) -> str:
     return "dynarec_other"
 
 
-def default_bisect_matrix_for_arch(target_arch: str | None = None) -> list[tuple[str, dict[str, str], str]]:
-    """Return the default bisection matrix, adding NATIVEFLAGS=0 for RV64/LA64/PPC64LE."""
+def default_bisect_matrix_for_arch(
+    target_arch: str | None = None,
+    *,
+    is_box32: bool = False,
+) -> list[tuple[str, dict[str, str], str]]:
+    """Return the default bisection matrix, adding ALIGNED_ATOMICS=1 for Box32 and NATIVEFLAGS=0 on RV64/LA64/PPC64LE."""
     steps = list(DEFAULT_BISECT_MATRIX)
+    if is_box32:
+        steps.insert(
+            2,
+            (
+                "ALIGNED_ATOMICS=1",
+                {"BOX64_DYNAREC_ALIGNED_ATOMICS": "1"},
+                "Aligned atomics isolation (32-bit x86 unaligned LOCK prefixes)",
+            ),
+        )
     if target_arch in ("rv64", "la64", "ppc64le"):
         steps.insert(
-            3,
+            len(steps) - 1,
             (
                 "NATIVEFLAGS=0",
                 {"BOX64_DYNAREC_NATIVEFLAGS": "0"},
@@ -99,14 +114,19 @@ def bisect_dynarec_flags(
     *,
     exec_prefix: list[str] | None = None,
     target_arch: str | None = None,
+    is_box32: bool = False,
     base_env: dict[str, str] | None = None,
     matrix: list[tuple[str, dict[str, str], str]] | None = None,
     timeout: float = 60.0,
 ) -> BisectResult:
-    """Sweep DYNAREC=0 -> STRONGMEM=2 -> SAFEFLAGS=2 (-> NATIVEFLAGS=0 on RV64/LA64) -> BIGBLOCK=0."""
+    """Sweep DYNAREC=0 -> STRONGMEM=2 -> (ALIGNED_ATOMICS=1) -> SAFEFLAGS=2 -> (NATIVEFLAGS=0) -> BIGBLOCK=0."""
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
-    steps = matrix if matrix is not None else default_bisect_matrix_for_arch(target_arch)
+    steps = (
+        matrix
+        if matrix is not None
+        else default_bisect_matrix_for_arch(target_arch, is_box32=is_box32)
+    )
     entries: list[BisectEntry] = []
 
     for idx, (label, overrides, desc) in enumerate(steps, start=1):
