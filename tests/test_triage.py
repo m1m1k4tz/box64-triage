@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -201,6 +204,147 @@ int main(void) {
             self.assertIn("route_a_wrapper_gap", md)
             self.assertIn("GO(crc32_combine_gen, LFl)", md)
             self.assertLessEqual(len(md), MAX_REPORT_CHARS)
+
+
+def _has_qemu_riscv64() -> bool:
+    return bool(shutil.which("qemu-riscv64") or shutil.which("qemu-riscv64-static"))
+
+
+@unittest.skipUnless(
+    bool(os.environ.get("BOX64_RV64_BIN"))
+    and Path(os.environ.get("BOX64_RV64_BIN", "")).is_file()
+    and _has_qemu_riscv64(),
+    "Set BOX64_RV64_BIN and install qemu-riscv64 to run live RV64 box64-triage E2E tests",
+)
+class TestLiveRv64Triage(unittest.TestCase):
+    def _run_cli_json(self, argv: list[str]) -> tuple[int, dict[str, object]]:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = main(argv)
+        raw = buf.getvalue().strip()
+        self.assertTrue(raw, f"Expected JSON output from box64-triage {' '.join(argv)}")
+        return rc, json.loads(raw)
+
+    def test_live_rv64_ab_profile_sweep_and_binary_diff(self):
+        rv64_bin = os.environ["BOX64_RV64_BIN"]
+        rc, data = self._run_cli_json(
+            [
+                "ab",
+                "--arch",
+                "rv64",
+                "--box64",
+                rv64_bin,
+                "--box64-b",
+                rv64_bin,
+                "--asm",
+                "addps xmm0, xmm1",
+                "--seed",
+                "42",
+                "--rv64-profiles",
+                "vlen128,vlen256_zfa,vlen256_zfa_zacas",
+                "--nativeflags",
+                "0",
+                "--compare-native",
+                "--ignore-mxcsr-flags",
+                "--compact",
+            ]
+        )
+        self.assertEqual(rc, 0, data)
+        self.assertEqual(data["mode"], "ab_harness")
+        self.assertEqual(data["status"], "pass")
+        self.assertEqual(data["box64_a"], rv64_bin)
+        self.assertEqual(data["box64_b"], rv64_bin)
+        self.assertGreaterEqual(data["passed"], 2)
+        self.assertEqual(data["failed"], 0)
+        self.assertEqual(data["regressed"], 0)
+
+        by_profile = {e["profile"]: e for e in data["entries"]}
+        for prof in ("vlen128", "vlen256_zfa"):
+            self.assertIn(prof, by_profile)
+            entry = by_profile[prof]
+            self.assertEqual(entry["a_status"], "pass")
+            self.assertEqual(entry["b_status"], "pass")
+            self.assertEqual(entry["ab_verdict"], "both_pass")
+            self.assertEqual(entry["emitted_inst_delta"], 0)
+            self.assertGreater(entry["a_host_inst_count"], 0)
+            self.assertEqual(entry["b_host_inst_count"], entry["a_host_inst_count"])
+
+        self.assertIn("vlen256_zfa_zacas", by_profile)
+        zacas_entry = by_profile["vlen256_zfa_zacas"]
+        if zacas_entry["status"] == "skipped":
+            self.assertIn("zacas", zacas_entry["skip_reason"].lower())
+        else:
+            self.assertEqual(zacas_entry["ab_verdict"], "both_pass")
+            self.assertEqual(zacas_entry["emitted_inst_delta"], 0)
+
+    def test_live_rv64_ab_cosim_3527(self):
+        rv64_bin = os.environ["BOX64_RV64_BIN"]
+        rc, data = self._run_cli_json(
+            [
+                "ab",
+                "--arch",
+                "rv64",
+                "--box64",
+                rv64_bin,
+                "--box64-b",
+                rv64_bin,
+                "--asm",
+                "add rax, rbx; adc rcx, rdx",
+                "--seed",
+                "7",
+                "--rv64-profile",
+                "vlen256_zfa",
+                "--cosim-3527",
+                "--compact",
+            ]
+        )
+        self.assertEqual(rc, 0, data)
+        self.assertEqual(data["mode"], "ab_harness")
+        self.assertTrue(data["cosim_3527"])
+        entry = data["entries"][0]
+        self.assertEqual(entry["profile"], "vlen256_zfa")
+        self.assertIn(
+            entry["cosim_3527"]["verdict"],
+            ("spill_nf_registers_fixed", "spill_nf_registers_bug_present"),
+        )
+        self.assertEqual(entry["cosim_3527"]["nf0_dynarec_test"]["status"], "pass")
+        self.assertIn("cosim_3527_b", entry)
+        self.assertIn(entry["ab_verdict"], ("both_pass", "both_fail"))
+
+    def test_live_rv64_incremental_ccache_rebuild(self):
+        box64_repo = os.environ.get("BOX64_REPO")
+        rv64_bin = Path(os.environ["BOX64_RV64_BIN"]).resolve()
+        build_dir = Path(os.environ.get("BOX64_RV64_BUILD_DIR", str(rv64_bin.parent))).resolve()
+
+        if not box64_repo or not Path(box64_repo).is_dir():
+            self.skipTest("Set BOX64_REPO to run live RV64 incremental build test")
+        if not (build_dir / "CMakeCache.txt").is_file():
+            self.skipTest(f"Requires pre-configured RV64 build dir with CMakeCache.txt: {build_dir}")
+        if not shutil.which("ccache"):
+            self.skipTest("Requires ccache on PATH")
+        if not (shutil.which("riscv64-linux-gnu-gcc-14") or shutil.which("riscv64-linux-gnu-gcc")):
+            self.skipTest("Requires riscv64-linux-gnu-gcc cross-compiler on PATH")
+
+        rc, data = self._run_cli_json(
+            [
+                "build",
+                "--box64-repo",
+                box64_repo,
+                "--build-dir",
+                str(build_dir),
+                "--arch",
+                "rv64",
+                "--format",
+                "json",
+            ]
+        )
+        self.assertEqual(rc, 0, data)
+        self.assertEqual(data["arch"], "rv64")
+        self.assertTrue(data["used_ccache"])
+        self.assertTrue(str(data["c_compiler"]).startswith("riscv64-linux-gnu-gcc"))
+        self.assertEqual(data["configure_seconds"], 0.0)
+        self.assertLess(data["build_seconds"], 30.0)
+        self.assertTrue(Path(str(data["box64_bin"])).is_file())
 
 
 if __name__ == "__main__":
