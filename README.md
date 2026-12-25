@@ -15,9 +15,15 @@ Zero third-party Python dependencies (Python 3.10+ stdlib only) and **read-only 
 | Step | Automated Action | Signal / Outcome | Next Route |
 | :--- | :--- | :--- | :--- |
 | **1. Baseline Capture** | Runs with `BOX64_LOG=1` & `BOX64_SHOWSEGV=1` (full stderr to disk, tailing last 80 lines) | `Error: Symbol ... not found` or `Cannot dlopen` | **Route A: Wrapper Gap** |
-| **2. Flag-Matrix Bisection** | Sweeps `DYNAREC=0` → `STRONGMEM=2` → `SAFEFLAGS=2` → `BIGBLOCK=0` | Passes with `DYNAREC=0`, fails with default DynaRec | **Route B: DynaRec Bug** |
+| **2. Flag-Matrix Bisection** | Sweeps `DYNAREC=0` → `STRONGMEM=2` → `SAFEFLAGS=2` → (`NATIVEFLAGS=0` on RV64/LA64/PPC64LE) → `BIGBLOCK=0` | Passes with `DYNAREC=0`, fails with default DynaRec | **Route B: DynaRec Bug** |
 | **3. Tool Dispatch** | Dispatches to `box64-wrapper-diff` + `wrapperhelper` (Route A) or `box64-opcode-matrix` + `box64-dynarec-oracle` (Route B) | Trivial vs. complex wrapper / opcode status + oracle diff | **RCA Bundle** |
 | **4. Context Packaging** | Bundles failing RIP, decoded opcode, bisection table, tool findings, and repro command into `rca_report.md` (<4k tokens) + `rca_report.json` | Compact high-signal root cause | Human / Agent Fix |
+
+### RV64 Cross-Build, QEMU Auto-Wrapping & A/B Harness (`box64-triage rv64-profiles` / `ab`)
+- **Cross-compile auto-detection**: `box64-triage build --arch rv64` (or `arm64`/`la64`/`ppc64le`) auto-detects the cross-compiler (e.g. `riscv64-linux-gnu-gcc`), disables `mold` when cross-compiling, and overrides `CMAKE_C_FLAGS_RELWITHDEBINFO` so `-O1 -g1` is preserved instead of falling back to `-O2 -g`.
+- **Transparent QEMU-user wrapping**: `box64-triage run` inspects the Box64 binary's ELF `e_machine` header and wraps cross-arch binaries with `qemu-riscv64` / `qemu-aarch64` automatically (override with `--qemu`, `--qemu-cpu`, `--rv64-profile`, `--sysroot`, or `--no-qemu`).
+- **`box64-triage rv64-profiles`**: Lists and probes local `qemu-riscv64` support for named RV64 CPU profiles (VLEN=128/256, `Zba`/`Zbb`/`Zbs`, `Zfa`, `Zacas`).
+- **`box64-triage ab`**: Forwards A/B binary comparisons, RV64 profile matrix sweeps, and 3-way `#3527` (`SPILL_NF_REGISTERS`) nativeflags cosim checks directly to `box64-dynarec-oracle`.
 
 ### Phase 3: End-to-End Wrapper Addition Pipeline (`box64-triage wrapper-flow`)
 1. Parses Box64 stderr via `box64-wrapper-diff from-log --format json` to identify the host `.so`, `wrapped*_private.h`, and whether each missing symbol is absent or already commented (`//GO`).
@@ -45,6 +51,38 @@ Zero third-party Python dependencies (Python 3.10+ stdlib only) and **read-only 
 
 # 4. Generate a CoW Wine prefix + warm wineserver helper script
 ./scripts/box64_triage.py wine-env --prefix ~/.wine-clean --work /tmp/wine-triage -o /tmp/warm_wine.sh
+
+# 5. Cross-compile RV64 Box64 (auto-detects riscv64-linux-gnu-gcc, preserves -O1 -g1)
+./scripts/box64_triage.py build --box64-repo /path/to/box64 --build-dir /tmp/box64-build-rv64 --arch rv64
+
+# 6. Probe local qemu-riscv64 support for named RV64 CPU extension profiles
+./scripts/box64_triage.py rv64-profiles
+
+# 7. Triage a cross-compiled RV64 binary transparently under qemu-riscv64
+./scripts/box64_triage.py run \
+  --arch rv64 \
+  --rv64-profile rvv256-zfa \
+  --box64 /tmp/box64-build-rv64/box64 \
+  --box64-repo /path/to/box64 \
+  --run-oracle \
+  --out-dir /tmp/triage-rv64 \
+  -- /path/to/failing_app
+
+# 8. Sweep RV64 extension profiles or A/B compare two Box64 binaries
+./scripts/box64_triage.py ab \
+  --arch rv64 \
+  --box64 /tmp/box64-build-rv64/box64 \
+  --rv64-profiles vlen128,vlen256,vlen256_zfa \
+  --asm "roundsd xmm0, xmm1, 0" \
+  --compare-native --ignore-mxcsr-flags
+
+# 9. Run the 3-way #3527 (SPILL_NF_REGISTERS) nativeflags cosim check
+./scripts/box64_triage.py ab \
+  --arch rv64 \
+  --box64 /tmp/box64-build-rv64/box64 \
+  --rv64-profile vlen256_zfa \
+  --asm "test rax, rax; jz 1f; mov rbx, 1; 1: nop" \
+  --cosim-3527 --compare-native
 ```
 
 Or install as a CLI command:
