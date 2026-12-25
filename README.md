@@ -83,6 +83,22 @@ Zero third-party Python dependencies (Python 3.10+ stdlib only) and **read-only 
   --rv64-profile vlen256_zfa \
   --asm "test rax, rax; jz 1f; mov rbx, 1; 1: nop" \
   --cosim-3527 --compare-native
+
+# 10. Build a separate Box32 profile (defaults to /tmp/box64-build-agent_box32)
+./scripts/box64_triage.py build --box64-repo /path/to/box64 --box32 --arch rv64
+
+# 11. Triage a 32-bit i386 guest (auto-detects ELFCLASS32, injects x86lib, parses EIP, routes wrapped32/)
+./scripts/box64_triage.py run \
+  --box64 /tmp/box64-build-agent_box32/box64 \
+  --box64-repo /path/to/box64 \
+  --out-dir /tmp/triage-box32 \
+  -- /path/to/game_i386
+
+# 12. Run 32-bit Box32 cosimulation presets (x87_fpu, tls_gs, flags32) or custom --m32 snippets
+./scripts/box64_triage.py ab \
+  --arch rv64 \
+  --box64 /tmp/box64-build-rv64_box32/box64 \
+  --box32-preset x87_fpu
 ```
 
 Or install as a CLI command:
@@ -91,6 +107,12 @@ Or install as a CLI command:
 pip install -e .
 box64-triage --help
 ```
+
+## Box32 Support
+- **`build --box32` / `--box32-binfmt`**: Appends `-DBOX32=ON` (and `-DBOX32_BINFMT=ON` on native builds only, forced `OFF` on cross-compiles), isolates the default build directory to `*_box32`, and warns early if a target architecture (such as `ppc64le`) lacks Box32 DynaRec tables.
+- **Automatic `ELFCLASS32` (`EM_386`) guest triage**: `run` tags `rca_report.json`/`rca_report.md` with `"guest_arch": "i386"`, `"mode": "box32"`, verifies the Box64 binary includes Box32 support, auto-sets `BOX64_LD_LIBRARY_PATH=<repo>/x86lib` when unset, extracts 32-bit `EIP` / `EAX`–`EDI` registers, routes 32-bit `MAP_32BIT` / `>0xc0000000` exhaustion to `route_d_box32_mmap_exhaustion`, and adds `BOX64_DYNAREC_ALIGNED_ATOMICS=1` to Step 2 bisection.
+- **Box32 wrapper routing (`src/wrapped32/`)**: `wrapper-flow` passes `--bits 32` for Box32 logs, resolves headers under `src/wrapped32/`, and flags 32-to-64 ABI-sensitive signatures (`**`, `long`, `size_t`, `time_t`, structs) as `complex` (`GOM`/`DATAM`) instead of trivial `GO` stubs.
+- **`ab --box32` / `--m32` & `--box32-preset`**: Forwards `--m32` to `box64-dynarec-oracle` and includes built-in presets for `x87_fpu`, `tls_gs`, and `flags32`.
 
 ## Use Cases for Maintainers
 

@@ -9,37 +9,43 @@ import os
 from pathlib import Path
 import sys
 
-from .builder import configure_and_build_agent, generate_warm_wine_script
+from .builder import configure_and_build_agent, default_build_dir, generate_warm_wine_script
 from .qemu import probe_all_rv64_profiles
 from .report import render_rca_markdown, write_rca_bundle
-from .router import run_ab_pipeline, run_triage_pipeline, run_wrapper_pipeline
+from .router import BOX32_AB_PRESETS, run_ab_pipeline, run_triage_pipeline, run_wrapper_pipeline
 
 
 def _cmd_build(args: argparse.Namespace) -> int:
     if not args.box64_repo:
         print("error: --box64-repo (or $BOX64_REPO) is required", file=sys.stderr)
         return 2
+    eff_build_dir = args.build_dir or default_build_dir(box32=args.box32, arch=args.arch)
     res = configure_and_build_agent(
         args.box64_repo,
-        args.build_dir,
+        eff_build_dir,
         arch=args.arch,
         c_compiler=args.cc,
         c_flags=args.c_flags,
         jobs=args.jobs,
         reconfigure=args.reconfigure,
+        box32=args.box32,
+        box32_binfmt=args.box32_binfmt,
         extra_cmake_args=args.cmake_arg,
     )
     if args.format == "json":
         sys.stdout.write(json.dumps(res.to_dict(), indent=2) + "\n")
     else:
         cc_info = f", cc={res.c_compiler}" if res.c_compiler else ""
+        b32_info = ", box32=ON" if res.box32 else ""
         sys.stdout.write(
-            f"Build dir: {res.build_dir} (arch={res.arch}{cc_info}, "
+            f"Build dir: {res.build_dir} (arch={res.arch}{cc_info}{b32_info}, "
             f"ninja={res.used_ninja}, mold={res.used_mold}, ccache={res.used_ccache})\n"
             f"Configure: {res.configure_seconds:.2f}s | Build: {res.build_seconds:.2f}s | "
             f"Exit: {res.returncode}\n"
             f"Binary:    {res.box64_bin}\n"
         )
+        for warn in res.warnings:
+            sys.stderr.write(f"warning: {warn}\n")
         if res.returncode != 0 and res.stderr_tail:
             sys.stderr.write(res.stderr_tail + "\n")
     return res.returncode
@@ -159,12 +165,18 @@ def _cmd_ab(args: argparse.Namespace) -> int:
         cand = Path(args.build_dir) / "box64"
         box64_bin = str(cand) if cand.is_file() else "box64"
 
+    asm_snippet = args.asm
+    is_box32 = bool(args.box32 or args.box32_preset)
+    if args.box32_preset:
+        asm_snippet = BOX32_AB_PRESETS[args.box32_preset][0]
+
     rc, payload = run_ab_pipeline(
         arch=args.arch,
         box64_bin=box64_bin,
         box64_b=args.box64_b,
-        asm=args.asm,
+        asm=asm_snippet,
         hex_bytes=args.hex_bytes,
+        box32=is_box32,
         rv64_profile=args.rv64_profile,
         rv64_profiles=args.rv64_profiles,
         qemu_cpu=args.qemu_cpu,
@@ -211,10 +223,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_build.add_argument(
         "--build-dir",
-        default="/tmp/box64-build-agent",
-        help="Out-of-tree build directory (default: /tmp/box64-build-agent).",
+        default=None,
+        help="Out-of-tree build directory (default: /tmp/box64-build-agent or /tmp/box64-build-agent_box32 with --box32).",
     )
     p_build.add_argument("--arch", choices=("x86_64", "arm64", "rv64", "la64", "ppc64le"), default=None)
+    p_build.add_argument(
+        "--box32",
+        action="store_true",
+        help="Enable Box32 (-DBOX32=ON) and default to a separate *_box32 build directory.",
+    )
+    p_build.add_argument(
+        "--box32-binfmt",
+        action="store_true",
+        help="Also enable -DBOX32_BINFMT=ON on native builds (ignored when cross-compiling).",
+    )
     p_build.add_argument(
         "--cc",
         default=None,
@@ -310,8 +332,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run RV64/ARM64 A/B comparison, QEMU extension profile matrix (VLEN=128/256, Zfa, Zacas), and #3527 cosim probe.",
     )
     src = p_ab.add_mutually_exclusive_group(required=True)
-    src.add_argument("--asm", help="x86_64 assembly snippet (Intel syntax).")
-    src.add_argument("--hex", dest="hex_bytes", help="Raw x86_64 machine-code hex bytes.")
+    src.add_argument("--asm", help="x86_64 / i386 assembly snippet (Intel syntax).")
+    src.add_argument("--hex", dest="hex_bytes", help="Raw x86 machine-code hex bytes.")
+    src.add_argument(
+        "--box32-preset",
+        choices=sorted(BOX32_AB_PRESETS.keys()),
+        default=None,
+        help="Built-in 32-bit Box32 regression preset (x87_fpu, tls_gs, flags32); implies --box32.",
+    )
+    p_ab.add_argument(
+        "--box32",
+        "--m32",
+        dest="box32",
+        action="store_true",
+        help="Assemble and run as 32-bit i386 (ELFCLASS32 / --m32) for Box32 cosimulation.",
+    )
     p_ab.add_argument("--arch", default="rv64", choices=("rv64", "arm64", "la64", "ppc64le", "x86_64"))
     p_ab.add_argument("--box64", default=None, help="Primary Box64 binary (A).")
     p_ab.add_argument("--box64-b", default=None, help="Optional candidate Box64 binary (B) for A/B diff.")
