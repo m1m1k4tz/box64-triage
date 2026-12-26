@@ -619,7 +619,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument(
         "--kernels",
         default=None,
-        help="Micro-kernel selection ('default', 'all', 'quickwins', or comma-separated kernel names).",
+        help="Micro-kernel selection ('default', 'all', 'quickwins', 'batch2', or comma-separated kernel names).",
     )
     p_bench.add_argument(
         "--box32",

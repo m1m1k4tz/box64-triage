@@ -70,6 +70,20 @@ class TestBenchParsersAndUnit(unittest.TestCase):
         self.assertTrue(qw[0].seed_avx)
         self.assertEqual(qw[1].scratch_reg, "rdi")
 
+        b2 = resolve_micro_kernels("batch2")
+        self.assertEqual(
+            [k.name for k in b2],
+            [
+                "fp_ucomis_branch",
+                "rv64_dec_jg_loop",
+                "vex256_fma_loop",
+                "alu_flags_loop",
+                "box32_x87_stack",
+            ],
+        )
+        self.assertTrue(b2[2].seed_avx)
+        self.assertTrue(b2[4].m32)
+
         parser = build_parser()
         ab_args = parser.parse_args(["ab", "--asm", "nop", "--no-check-flags", "--env", "BOX64_DYNAREC_ALIGNED_ATOMICS=1"])
         self.assertEqual(ab_args.env, ["BOX64_DYNAREC_ALIGNED_ATOMICS=1"])

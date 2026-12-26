@@ -245,6 +245,33 @@ MICRO_KERNELS: dict[str, MicroKernelSpec] = {
         asm="push rbx; push r12; push r13; push r14; add rax, rbx; pop r14; pop r13; pop r12; pop rbx",
         default=False,
     ),
+    "fp_ucomis_branch": MicroKernelSpec(
+        name="fp_ucomis_branch",
+        category="fp",
+        description="UCOMISD/UCOMISS + JA/JB FP branch pair (tracks RV64 COMIS_MARK/COMIS_JCC fusion parity with LA64 & ARM64)",
+        asm="ucomisd xmm0, xmm1; ja .L_u1; add rax, 1; .L_u1: ucomiss xmm2, xmm3; jb .L_u2; add rbx, 1; .L_u2: nop",
+        default=False,
+    ),
+    "rv64_dec_jg_loop": MicroKernelSpec(
+        name="rv64_dec_jg_loop",
+        category="alu",
+        description="Signed countdown loop DEC ecx + JG (tracks RV64 nat_flags_sign fusion gap vs DEC+JNE and ARM64)",
+        asm="mov ecx, 4; .L_djg: add rax, rbx; dec ecx; jg .L_djg",
+        default=False,
+    ),
+    "vex256_fma_loop": MicroKernelSpec(
+        name="vex256_fma_loop",
+        category="avx2",
+        description="256-bit AVX2 VFMADD231PS loop (tracks RV64 VEX.256 LMUL=2 on VLEN=128 vs VLEN=256 and ARM64)",
+        asm=(
+            "vxorps ymm0, ymm0, ymm0; mov ecx, 4; "
+            ".L256_loop: vmovups ymm1, ymmword ptr [rdi]; vmovups ymm2, ymmword ptr [rdi+32]; "
+            "vfmadd231ps ymm0, ymm1, ymm2; dec ecx; jne .L256_loop"
+        ),
+        scratch_reg="rdi",
+        seed_avx=True,
+        default=False,
+    ),
 }
 
 QUICKWIN_KERNEL_NAMES: tuple[str, ...] = (
@@ -256,9 +283,17 @@ QUICKWIN_KERNEL_NAMES: tuple[str, ...] = (
     "push_pop_prologue",
 )
 
+BATCH2_KERNEL_NAMES: tuple[str, ...] = (
+    "fp_ucomis_branch",
+    "rv64_dec_jg_loop",
+    "vex256_fma_loop",
+    "alu_flags_loop",
+    "box32_x87_stack",
+)
+
 
 def resolve_micro_kernels(spec: str = "default", *, include_box32: bool = False) -> list[MicroKernelSpec]:
-    """Resolve a kernel selection ('default', 'all', 'quickwins', or comma-separated names) into MicroKernelSpecs."""
+    """Resolve a kernel selection ('default', 'all', 'quickwins', 'batch2', or comma-separated names) into MicroKernelSpecs."""
     raw = spec.strip()
     if not raw or raw.lower() == "default":
         return [
@@ -269,6 +304,8 @@ def resolve_micro_kernels(spec: str = "default", *, include_box32: bool = False)
         return list(MICRO_KERNELS.values())
     if raw.lower() == "quickwins":
         return [MICRO_KERNELS[name] for name in QUICKWIN_KERNEL_NAMES]
+    if raw.lower() == "batch2":
+        return [MICRO_KERNELS[name] for name in BATCH2_KERNEL_NAMES]
 
     selected: list[MicroKernelSpec] = []
     seen: set[str] = set()
