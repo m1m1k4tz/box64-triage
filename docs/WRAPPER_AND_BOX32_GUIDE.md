@@ -152,6 +152,7 @@ All three presets assemble 32-bit `ELFCLASS32` (`EM_386`) test binaries via `box
 | `time64_mktime_ctime` | Post-2038 `__mktime64` writeback (`tm_mday` overflow normalization) and `__ctime64` |
 | `float128_convert` | `strtof128` / `strfromf128` hidden-`sret` ABI and `endptr` writeback |
 | `strtold_convert` | `strtold` 80-bit `long double` / `HAVE_LD80BITS` wrapper availability and conversion |
+| `madvise_subpage` | 4K-subpage `madvise(MADV_DONTNEED)` & `posix_madvise` isolation against 16K/64K host-page clobbering or `EINVAL` |
 
 ```bash
 # Run all Box32 probes against a Box32 build (add --box64-b for A/B verdicts)

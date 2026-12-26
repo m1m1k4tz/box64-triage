@@ -299,6 +299,90 @@ int main(void) {
 }
 """
 
+_PROBE_MADVISE_SUBPAGE = r"""
+#define _GNU_SOURCE
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+
+#ifndef MAP_32BIT
+#define MAP_32BIT 0x40
+#endif
+
+int main(void) {
+    const size_t total = 64 * 1024;
+    uint8_t *raw = (uint8_t *)mmap(NULL, total, PROT_READ | PROT_WRITE,
+                                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    if (raw == MAP_FAILED) {
+        fprintf(stderr, "FAIL: mmap(64K) failed errno=%d\n", errno);
+        return 1;
+    }
+    /* Align base to a 16 KiB boundary inside the 64 KiB mapping */
+    uintptr_t aligned = ((uintptr_t)raw + 16383U) & ~(uintptr_t)16383U;
+    uint8_t *base = (uint8_t *)aligned;
+
+    /* Fill 4x 4 KiB sub-pages inside one 16 KiB window: page 0 = 0xA5, pages 1..3 = 0x5A */
+    memset(base, 0xA5, 4096);
+    memset(base + 4096, 0x5A, 12288);
+
+    /* 1. madvise(16K-aligned, 4096, MADV_DONTNEED): raw GO(madvise) on 16K kernels wipes all 16 KiB */
+    if (madvise(base, 4096, MADV_DONTNEED) != 0) {
+        fprintf(stderr, "FAIL: madvise(base, 4096, MADV_DONTNEED) errno=%d\n", errno);
+        munmap(raw, total);
+        return 2;
+    }
+    for (size_t i = 0; i < 4096; ++i) {
+        if (base[i] != 0) {
+            fprintf(stderr, "FAIL: base[%zu]=0x%02x expected 0 after MADV_DONTNEED\n", i, base[i]);
+            munmap(raw, total);
+            return 3;
+        }
+    }
+    for (size_t i = 4096; i < 16384; ++i) {
+        if (base[i] != 0x5A) {
+            fprintf(stderr, "FAIL: adjacent sub-page clobbered at +%zu (got 0x%02x, expected 0x5A)\n", i, base[i]);
+            munmap(raw, total);
+            return 4;
+        }
+    }
+
+    /* 2. madvise(4K-aligned non-16K-aligned, 4096, MADV_DONTNEED): raw GO(madvise) returns EINVAL on 16K kernels */
+    if (madvise(base + 4096, 4096, MADV_DONTNEED) != 0) {
+        fprintf(stderr, "FAIL: madvise(base+4096, 4096, MADV_DONTNEED) errno=%d\n", errno);
+        munmap(raw, total);
+        return 5;
+    }
+    for (size_t i = 4096; i < 8192; ++i) {
+        if (base[i] != 0) {
+            fprintf(stderr, "FAIL: base[%zu]=0x%02x expected 0 after sub-page MADV_DONTNEED\n", i, base[i]);
+            munmap(raw, total);
+            return 6;
+        }
+    }
+    for (size_t i = 8192; i < 16384; ++i) {
+        if (base[i] != 0x5A) {
+            fprintf(stderr, "FAIL: trailing sub-page clobbered at +%zu (got 0x%02x, expected 0x5A)\n", i, base[i]);
+            munmap(raw, total);
+            return 7;
+        }
+    }
+
+    /* 3. posix_madvise(base+4096, 4096, POSIX_MADV_DONTNEED) must succeed on 16K kernels */
+    int prc = posix_madvise(base + 4096, 4096, POSIX_MADV_DONTNEED);
+    if (prc != 0) {
+        fprintf(stderr, "FAIL: posix_madvise(base+4096, 4096, POSIX_MADV_DONTNEED) rc=%d\n", prc);
+        munmap(raw, total);
+        return 8;
+    }
+
+    munmap(raw, total);
+    printf("PASS: madvise_subpage\n");
+    return 0;
+}
+"""
+
 
 @dataclass(frozen=True)
 class Box32ProbeSpec:
@@ -337,6 +421,11 @@ BOX32_PROBES: dict[str, Box32ProbeSpec] = {
         description="Verify 32-bit strtold wrapper across HAVE_LD80BITS and non-LD80BITS hosts (#4951)",
         c_source=_PROBE_STRTOLD_CONVERT,
         extra_ldflags=("-lm",),
+    ),
+    "madvise_subpage": Box32ProbeSpec(
+        name="madvise_subpage",
+        description="Verify 4K-subpage madvise(MADV_DONTNEED) & posix_madvise isolation on 16K/64K kernels",
+        c_source=_PROBE_MADVISE_SUBPAGE,
     ),
 }
 
