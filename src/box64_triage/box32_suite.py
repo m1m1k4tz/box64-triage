@@ -383,6 +383,96 @@ int main(void) {
 }
 """
 
+_PROBE_MMAP2_PGOFF = r"""
+#define _GNU_SOURCE
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#ifndef __NR_mmap2
+#define __NR_mmap2 192
+#endif
+
+static void *raw_int80_mmap2(void *addr, size_t len, int prot, int flags, int fd, unsigned long pgoff) {
+    unsigned long ret;
+    __asm__ volatile(
+        "pushl %%ebp\n\t"
+        "movl %6, %%ebp\n\t"
+        "int $0x80\n\t"
+        "popl %%ebp\n\t"
+        : "=a"(ret)
+        : "0"(__NR_mmap2), "b"(addr), "c"(len), "d"(prot), "S"(flags), "g"(pgoff), "D"(fd)
+        : "memory", "cc"
+    );
+    if (ret > (unsigned long)-4096L) {
+        errno = (int)(-(long)ret);
+        return MAP_FAILED;
+    }
+    return (void *)ret;
+}
+
+int main(void) {
+    char tmpl[] = "/tmp/box32_mmap2_XXXXXX";
+    int fd = mkstemp(tmpl);
+    if (fd < 0) {
+        fprintf(stderr, "FAIL: mkstemp errno=%d\n", errno);
+        return 1;
+    }
+    unlink(tmpl);
+
+    uint8_t buf[8192];
+    memset(buf, 'A', 4096);
+    memset(buf + 4096, 'B', 4096);
+    if (write(fd, buf, sizeof(buf)) != (ssize_t)sizeof(buf)) {
+        fprintf(stderr, "FAIL: write errno=%d\n", errno);
+        close(fd);
+        return 2;
+    }
+
+    int failed = 0;
+
+    /* 1. libc syscall(SYS_mmap2, ..., pgoff=1) -> byte offset 4096 ('B') */
+    errno = 0;
+    long r1 = syscall(__NR_mmap2, NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 1);
+    if (r1 == -1 || (void *)r1 == MAP_FAILED) {
+        fprintf(stderr, "FAIL: syscall(SYS_mmap2, pgoff=1) failed ret=%ld errno=%d (%s)\n",
+                r1, errno, strerror(errno));
+        failed = 3;
+    } else {
+        uint8_t *p1 = (uint8_t *)(uintptr_t)r1;
+        if (p1[0] != 'B') {
+            fprintf(stderr, "FAIL: syscall(SYS_mmap2, pgoff=1) got 0x%02x expected 'B' (0x42)\n", p1[0]);
+            failed = 4;
+        }
+        munmap(p1, 4096);
+    }
+
+    /* 2. raw int $0x80 mmap2 (pgoff=1) -> byte offset 4096 ('B') */
+    errno = 0;
+    uint8_t *p2 = (uint8_t *)raw_int80_mmap2(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 1);
+    if (p2 == MAP_FAILED) {
+        fprintf(stderr, "FAIL: int80 mmap2(pgoff=1) failed errno=%d (%s)\n", errno, strerror(errno));
+        if (!failed) failed = 5;
+    } else {
+        if (p2[0] != 'B') {
+            fprintf(stderr, "FAIL: int80 mmap2(pgoff=1) got 0x%02x expected 'B' (0x42)\n", p2[0]);
+            if (!failed) failed = 6;
+        }
+        munmap(p2, 4096);
+    }
+
+    close(fd);
+    if (failed) return failed;
+    printf("PASS: mmap2_pgoff\n");
+    return 0;
+}
+"""
+
 
 @dataclass(frozen=True)
 class Box32ProbeSpec:
@@ -426,6 +516,11 @@ BOX32_PROBES: dict[str, Box32ProbeSpec] = {
         name="madvise_subpage",
         description="Verify 4K-subpage madvise(MADV_DONTNEED) & posix_madvise isolation on 16K/64K kernels",
         c_source=_PROBE_MADVISE_SUBPAGE,
+    ),
+    "mmap2_pgoff": Box32ProbeSpec(
+        name="mmap2_pgoff",
+        description="Verify i386 SYS_mmap2 (192) multiplies pgoff by 4096 via both syscall() and int $0x80",
+        c_source=_PROBE_MMAP2_PGOFF,
     ),
 }
 
@@ -501,15 +596,23 @@ def _run_single_probe(
             timeout=timeout,
         )
         dur = time.monotonic() - t0
-        status = "pass" if proc.returncode == 0 else "fail"
+        out_s = proc.stdout or ""
+        err_s = proc.stderr or ""
+        passed = (
+            proc.returncode == 0
+            and f"PASS: {spec.name}" in out_s
+            and "FAIL:" not in err_s
+            and "FAIL:" not in out_s
+        )
+        status = "pass" if passed else "fail"
         return Box32CaseResult(
             name=spec.name,
             description=spec.description,
             status=status,
             returncode=proc.returncode,
             duration_seconds=dur,
-            stdout=proc.stdout or "",
-            stderr=proc.stderr or "",
+            stdout=out_s,
+            stderr=err_s,
         )
     except subprocess.TimeoutExpired as exc:
         dur = time.monotonic() - t0

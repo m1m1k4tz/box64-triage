@@ -386,6 +386,7 @@ class TestBox32WrapperRoutingAndAbForwarding(unittest.TestCase):
         self.assertIn("float128_convert", BOX32_PROBES)
         self.assertIn("strtold_convert", BOX32_PROBES)
         self.assertIn("madvise_subpage", BOX32_PROBES)
+        self.assertIn("mmap2_pgoff", BOX32_PROBES)
 
         def _fake_compile(spec, out_dir, **_kw):
             p = out_dir / spec.name

@@ -153,6 +153,7 @@ All three presets assemble 32-bit `ELFCLASS32` (`EM_386`) test binaries via `box
 | `float128_convert` | `strtof128` / `strfromf128` hidden-`sret` ABI and `endptr` writeback |
 | `strtold_convert` | `strtold` 80-bit `long double` / `HAVE_LD80BITS` wrapper availability and conversion |
 | `madvise_subpage` | 4K-subpage `madvise(MADV_DONTNEED)` & `posix_madvise` isolation against 16K/64K host-page clobbering or `EINVAL` |
+| `mmap2_pgoff` | Linux i386 `SYS_mmap2` (`192`) 4096-byte page-unit offset (`pgoff << 12`) via both `syscall()` and `int $0x80` |
 
 ```bash
 # Run all Box32 probes against a Box32 build (add --box64-b for A/B verdicts)
