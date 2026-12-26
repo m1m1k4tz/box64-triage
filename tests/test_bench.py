@@ -55,6 +55,32 @@ class TestBenchParsersAndUnit(unittest.TestCase):
         self.assertEqual(rvv_opt[0].scratch_reg, "rdi")
         self.assertTrue(rvv_opt[0].seed_avx)
 
+        qw = resolve_micro_kernels("quickwins")
+        self.assertEqual(
+            [k.name for k in qw],
+            [
+                "arm64_fma3_gaps",
+                "lock_atomic_suite",
+                "rv64_zfa_scalar_round",
+                "rv64_x87_frndint",
+                "rv64_simd_upper_zero",
+                "push_pop_prologue",
+            ],
+        )
+        self.assertTrue(qw[0].seed_avx)
+        self.assertEqual(qw[1].scratch_reg, "rdi")
+
+        parser = build_parser()
+        ab_args = parser.parse_args(["ab", "--asm", "nop", "--no-check-flags", "--env", "BOX64_DYNAREC_ALIGNED_ATOMICS=1"])
+        self.assertEqual(ab_args.env, ["BOX64_DYNAREC_ALIGNED_ATOMICS=1"])
+        self.assertTrue(ab_args.no_check_flags)
+        bench_args = parser.parse_args(
+            ["bench", "--kernels", "quickwins", "--production", "--env", "BOX64_DYNAREC_ALIGNED_ATOMICS=1"]
+        )
+        self.assertEqual(bench_args.kernels, "quickwins")
+        self.assertTrue(bench_args.production)
+        self.assertEqual(bench_args.env, ["BOX64_DYNAREC_ALIGNED_ATOMICS=1"])
+
         from box64_triage.qemu import map_rv64_profile_for_oracle
 
         self.assertEqual(map_rv64_profile_for_oracle("rvv128-zvbb"), ("vlen128_zvbb", None))

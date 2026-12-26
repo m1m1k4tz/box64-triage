@@ -892,8 +892,10 @@ def run_ab_pipeline(
     qemu_cpu: str | None = None,
     nativeflags: int | None = None,
     no_dynarec_test: bool = False,
+    no_check_flags: bool = False,
     cosim_3527: bool = False,
     seed: int | None = None,
+    seed_avx: bool = False,
     seeds: str | None = None,
     fp_edges: bool = False,
     fp_precision: str = "both",
@@ -901,6 +903,7 @@ def run_ab_pipeline(
     compare_native: bool = False,
     ignore_mxcsr_flags: bool = False,
     scratch_reg: str | None = None,
+    extra_env: dict[str, str] | None = None,
     jobs: int | None = None,
     tools_root: str | Path | None = None,
     timeout: float = 120.0,
@@ -956,10 +959,14 @@ def run_ab_pipeline(
         cmd.extend(["--nativeflags", str(nativeflags)])
     if no_dynarec_test:
         cmd.append("--no-dynarec-test")
+    if no_check_flags:
+        cmd.append("--no-check-flags")
     if cosim_3527:
         cmd.append("--cosim-3527")
     if seed is not None:
         cmd.extend(["--seed", str(seed)])
+    if seed_avx:
+        cmd.append("--seed-avx")
     if seeds:
         cmd.extend(["--seeds", seeds])
     if fp_edges:
@@ -972,6 +979,9 @@ def run_ab_pipeline(
         cmd.append("--ignore-mxcsr-flags")
     if scratch_reg:
         cmd.extend(["--scratch-reg", scratch_reg])
+    if extra_env:
+        for k, v in sorted(extra_env.items()):
+            cmd.extend(["--env", f"{k}={v}"])
     if jobs is not None:
         cmd.extend(["--jobs", str(jobs)])
 

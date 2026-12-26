@@ -240,6 +240,7 @@ def _cmd_ab(args: argparse.Namespace) -> int:
         qemu_cpu=args.qemu_cpu,
         nativeflags=args.nativeflags,
         no_dynarec_test=args.no_dynarec_test,
+        no_check_flags=args.no_check_flags,
         cosim_3527=args.cosim_3527,
         seed=args.seed,
         seeds=args.seeds,
@@ -249,6 +250,7 @@ def _cmd_ab(args: argparse.Namespace) -> int:
         compare_native=args.compare_native,
         ignore_mxcsr_flags=args.ignore_mxcsr_flags,
         scratch_reg=args.scratch_reg,
+        extra_env=_parse_kv_env(args.env) if args.env else None,
         jobs=args.jobs,
         tools_root=args.tools_root,
         timeout=args.timeout,
@@ -304,8 +306,8 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         cand = Path(args.build_dir) / "box64"
         box64_bin = str(cand) if cand.is_file() else "box64"
 
+    extra_env = _parse_kv_env(args.env) if args.env else None
     if target_cmd:
-        extra_env = _parse_kv_env(args.env)
         report = run_macro_bench(
             box64_bin,
             target_cmd,
@@ -322,10 +324,18 @@ def _cmd_bench(args: argparse.Namespace) -> int:
             runs=args.runs,
             warmup=args.warmup,
             profile_pass=not args.no_profile_pass,
-            extra_env=extra_env,
+            extra_env=extra_env or {},
             timeout=args.timeout,
         )
     else:
+        nativeflags = args.nativeflags
+        no_dynarec_test = args.no_dynarec_test
+        no_check_flags = args.no_check_flags
+        if args.production:
+            no_dynarec_test = True
+            no_check_flags = True
+            if nativeflags is None:
+                nativeflags = 1
         report = run_micro_bench(
             arch=args.arch,
             box64_bin=box64_bin,
@@ -335,10 +345,12 @@ def _cmd_bench(args: argparse.Namespace) -> int:
             rv64_profile=args.rv64_profile,
             rv64_profiles=args.rv64_profiles,
             qemu_cpu=args.qemu_cpu,
-            nativeflags=args.nativeflags,
-            no_dynarec_test=args.no_dynarec_test,
+            nativeflags=nativeflags,
+            no_dynarec_test=no_dynarec_test,
+            no_check_flags=no_check_flags,
             compare_native=not args.no_compare_native,
             ignore_mxcsr_flags=not args.strict_mxcsr_flags,
+            extra_env=extra_env,
             jobs=args.jobs,
             tools_root=args.tools_root,
             timeout=args.timeout,
@@ -568,6 +580,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ab.add_argument("--rv64-profiles", default=None, help="Multi-profile sweep ('default', 'all', or comma-separated names).")
     p_ab.add_argument("--nativeflags", type=int, choices=(0, 1), default=None, help="BOX64_DYNAREC_NATIVEFLAGS (0-1).")
     p_ab.add_argument("--no-dynarec-test", action="store_true", help="Disable BOX64_DYNAREC_TEST (use with --compare-native).")
+    p_ab.add_argument("--no-check-flags", action="store_true", help="Skip trailing pushfq; pop r15 flag check so final loop branches can fuse.")
     p_ab.add_argument("--cosim-3527", action="store_true", help="Run 3-way #3527 SPILL_NF_REGISTERS cosim matrix.")
     p_ab.add_argument("--seed", type=int, default=None)
     p_ab.add_argument("--seeds", default=None)
@@ -577,6 +590,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ab.add_argument("--compare-native", action="store_true")
     p_ab.add_argument("--ignore-mxcsr-flags", action="store_true")
     p_ab.add_argument("--scratch-reg", default=None)
+    p_ab.add_argument("--env", action="append", default=[], help="Extra KEY=VAL env override passed to Box64 (repeatable).")
     p_ab.add_argument("-j", "--jobs", type=int, default=None, help="Parallel worker threads forwarded to box64-dynarec-oracle.")
     p_ab.add_argument("--timeout", type=float, default=120.0)
     p_ab.add_argument("--compact", action="store_true")
@@ -605,7 +619,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument(
         "--kernels",
         default=None,
-        help="Micro-kernel selection ('default', 'all', or comma-separated kernel names).",
+        help="Micro-kernel selection ('default', 'all', 'quickwins', or comma-separated kernel names).",
     )
     p_bench.add_argument(
         "--box32",
@@ -635,10 +649,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--no-profile-pass", action="store_true", help="Skip BOX64_DYNAREC_MISSING/LOG profiling pass on macro runs.")
     p_bench.add_argument("--nativeflags", type=int, choices=(0, 1), default=None, help="BOX64_DYNAREC_NATIVEFLAGS for micro-kernels.")
     p_bench.add_argument("--no-dynarec-test", action="store_true", help="Disable BOX64_DYNAREC_TEST on micro-kernels.")
+    p_bench.add_argument("--no-check-flags", action="store_true", help="Skip trailing pushfq; pop r15 flag check on micro-kernels.")
+    p_bench.add_argument(
+        "--production",
+        action="store_true",
+        help="Benchmark true production codegen (--no-dynarec-test --no-check-flags --nativeflags 1; still checks correctness via --compare-native).",
+    )
     p_bench.add_argument("--no-compare-native", action="store_true", help="Disable native x86_64 comparison on micro-kernels.")
     p_bench.add_argument("--strict-mxcsr-flags", action="store_true", help="Do not ignore sticky MXCSR exception bits on micro-kernels.")
     p_bench.add_argument("-j", "--jobs", type=int, default=None, help="Parallel worker threads across kernels and oracle sweeps.")
-    p_bench.add_argument("--env", action="append", default=[], help="Extra KEY=VAL env override for macro runs (repeatable).")
+    p_bench.add_argument("--env", action="append", default=[], help="Extra KEY=VAL env override for micro or macro runs (repeatable).")
     p_bench.add_argument("--timeout", type=float, default=120.0, help="Per-invocation timeout in seconds (default: 120).")
     p_bench.add_argument("--format", choices=("markdown", "json"), default="markdown")
     p_bench.add_argument("--compact", action="store_true", help="Emit single-line JSON when --format json.")

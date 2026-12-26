@@ -182,11 +182,83 @@ MICRO_KERNELS: dict[str, MicroKernelSpec] = {
         seed_avx=True,
         default=False,
     ),
+    "arm64_fma3_gaps": MicroKernelSpec(
+        name="arm64_fma3_gaps",
+        category="avx2",
+        description="6 VEX 66 0F 38 opcodes missing in ARM64 DynaRec (VPERMILPD, VFMADDSUB132, VFMSUBADD132/213, VFNMSUB132/231SS)",
+        asm=(
+            "vpermilpd ymm0, ymm1, ymm2; vfmaddsub132ps ymm0, ymm1, ymm2; "
+            "vfmsubadd132ps ymm3, ymm1, ymm2; vfnmsub132ps ymm4, ymm1, ymm2; "
+            "vfmsubadd213ps ymm5, ymm1, ymm2; vfnmsub231ss xmm0, xmm1, xmm2"
+        ),
+        seed_avx=True,
+        default=False,
+    ),
+    "lock_atomic_suite": MicroKernelSpec(
+        name="lock_atomic_suite",
+        category="atomic",
+        description="32/64-bit LOCK CMPXCHG/XADD/ADD/INC/DEC + XCHG (tracks BOX64_DYNAREC_ALIGNED_ATOMICS & Zacas impact)",
+        asm=(
+            "lock cmpxchg qword ptr [rdi], rbx; lock xadd qword ptr [rdi+8], rax; "
+            "lock add dword ptr [rdi+16], 1; lock inc qword ptr [rdi+24]; "
+            "lock dec dword ptr [rdi+32]; xchg qword ptr [rdi+40], rcx"
+        ),
+        scratch_reg="rdi",
+        default=False,
+    ),
+    "rv64_zfa_scalar_round": MicroKernelSpec(
+        name="rv64_zfa_scalar_round",
+        category="fp",
+        description="SSE4.1/AVX ROUNDSS/SD/PS/PD & VROUNDSS/SD (tracks RV64 Zfa FROUNDS/FROUNDD adoption on scalar/VLEN=128 paths)",
+        asm=(
+            "roundss xmm0, xmm1, 0; roundsd xmm2, xmm3, 1; "
+            "roundps xmm4, xmm1, 2; roundpd xmm5, xmm3, 3; "
+            "vroundss xmm0, xmm0, xmm1, 0; vroundsd xmm2, xmm2, xmm3, 1"
+        ),
+        default=False,
+    ),
+    "rv64_x87_frndint": MicroKernelSpec(
+        name="rv64_x87_frndint",
+        category="fp",
+        description="x87 FRNDINT rounding sequence (tracks RV64 Zfa FROUNDS/FROUNDD fast path in dynarec_rv64_d9.c)",
+        asm="fld1; fadd st(0), st(0); fsqrt; frndint; fstp qword ptr [rdi]",
+        scratch_reg="rdi",
+        default=False,
+    ),
+    "rv64_simd_upper_zero": MicroKernelSpec(
+        name="rv64_simd_upper_zero",
+        category="avx",
+        description="VEX.128 loop dirtying 2 YMM uppers (triggers RV64 simd_flush_zero_uppers count<4 scalar SD xZR fallback)",
+        asm=(
+            "vxorps xmm0, xmm0, xmm0; vxorps xmm1, xmm1, xmm1; mov ecx, 4; "
+            ".L_uz_loop: vaddps xmm0, xmm0, xmmword ptr [rdi]; "
+            "vmulps xmm1, xmm1, xmmword ptr [rdi+16]; dec ecx; jg .L_uz_loop"
+        ),
+        scratch_reg="rdi",
+        seed_avx=True,
+        default=False,
+    ),
+    "push_pop_prologue": MicroKernelSpec(
+        name="push_pop_prologue",
+        category="control",
+        description="Consecutive PUSH/POP prologue & epilogue (tracks updateRspMerge parity on ARM64 vs RV64/LA64)",
+        asm="push rbx; push r12; push r13; push r14; add rax, rbx; pop r14; pop r13; pop r12; pop rbx",
+        default=False,
+    ),
 }
+
+QUICKWIN_KERNEL_NAMES: tuple[str, ...] = (
+    "arm64_fma3_gaps",
+    "lock_atomic_suite",
+    "rv64_zfa_scalar_round",
+    "rv64_x87_frndint",
+    "rv64_simd_upper_zero",
+    "push_pop_prologue",
+)
 
 
 def resolve_micro_kernels(spec: str = "default", *, include_box32: bool = False) -> list[MicroKernelSpec]:
-    """Resolve a kernel selection ('default', 'all', or comma-separated names) into MicroKernelSpecs."""
+    """Resolve a kernel selection ('default', 'all', 'quickwins', or comma-separated names) into MicroKernelSpecs."""
     raw = spec.strip()
     if not raw or raw.lower() == "default":
         return [
@@ -195,6 +267,8 @@ def resolve_micro_kernels(spec: str = "default", *, include_box32: bool = False)
         ]
     if raw.lower() == "all":
         return list(MICRO_KERNELS.values())
+    if raw.lower() == "quickwins":
+        return [MICRO_KERNELS[name] for name in QUICKWIN_KERNEL_NAMES]
 
     selected: list[MicroKernelSpec] = []
     seen: set[str] = set()
@@ -400,8 +474,10 @@ def run_micro_bench(
     qemu_cpu: str | None = None,
     nativeflags: int | None = None,
     no_dynarec_test: bool = False,
+    no_check_flags: bool = False,
     compare_native: bool = True,
     ignore_mxcsr_flags: bool = True,
+    extra_env: dict[str, str] | None = None,
     jobs: int | None = None,
     tools_root: str | Path | None = None,
     timeout: float = 120.0,
@@ -447,10 +523,13 @@ def run_micro_bench(
             qemu_cpu=qemu_cpu,
             nativeflags=nativeflags,
             no_dynarec_test=no_dynarec_test,
+            no_check_flags=no_check_flags,
             seed=kernel.seed,
+            seed_avx=kernel.seed_avx,
             compare_native=compare_native and not kernel.m32,
             ignore_mxcsr_flags=ignore_mxcsr_flags and not kernel.m32,
             scratch_reg=kernel.scratch_reg,
+            extra_env=extra_env,
             jobs=oracle_jobs,
             tools_root=tools_root,
             timeout=timeout,

@@ -110,6 +110,16 @@ Zero third-party Python dependencies (Python 3.10+ stdlib only) and **read-only 
   -j 4 \
   -o /tmp/bench_rv64.json
 
+# 13b. Benchmark quick-win targets (ARM64 FMA3 gaps, aligned_atomics, Zfa scalar round, YMM upper-zero, RSP merge) with --env overrides
+./scripts/box64_triage.py bench \
+  --arch rv64 \
+  --box64 /tmp/box64-build-rv64/box64 \
+  --kernels quickwins \
+  --rv64-profile vlen256_zfa \
+  --nativeflags 0 \
+  --env BOX64_DYNAREC_ALIGNED_ATOMICS=1 \
+  -j 4
+
 # 14. Diff two saved baseline/candidate benchmark JSON reports offline
 ./scripts/box64_triage.py bench --compare-json /tmp/bench_base.json /tmp/bench_cand.json
 
