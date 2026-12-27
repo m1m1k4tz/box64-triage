@@ -100,6 +100,13 @@ class TestBenchParsersAndUnit(unittest.TestCase):
         self.assertEqual(map_rv64_profile_for_oracle("rvv128-zvbb"), ("vlen128_zvbb", None))
         self.assertEqual(map_rv64_profile_for_oracle("rvv256-zvbb"), ("vlen256_zvbb", None))
 
+        sm_k = resolve_micro_kernels("strongmem_stack_spills,strongmem_stack_escape")
+        self.assertEqual(
+            [k.name for k in sm_k],
+            ["strongmem_stack_spills", "strongmem_stack_escape"],
+        )
+        self.assertEqual([k.category for k in sm_k], ["strongmem", "strongmem"])
+
         with self.assertRaises(ValueError):
             resolve_micro_kernels("no_such_kernel")
 

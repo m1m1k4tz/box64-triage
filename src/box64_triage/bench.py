@@ -272,6 +272,30 @@ MICRO_KERNELS: dict[str, MicroKernelSpec] = {
         seed_avx=True,
         default=False,
     ),
+    "strongmem_stack_spills": MicroKernelSpec(
+        name="strongmem_stack_spills",
+        category="strongmem",
+        description="Freshly allocated non-escaping stack frame spills/reloads in a loop (positive target for RV64 FSM STRONGMEM fence elision)",
+        asm=(
+            "mov ecx, 4; "
+            ".L_sm_spills: sub rsp, 32; mov qword ptr [rsp+8], rax; mov qword ptr [rsp+16], rbx; "
+            "movups xmmword ptr [rsp], xmm0; add rax, qword ptr [rsp+8]; mov qword ptr [rsp+24], rax; "
+            "add rsp, 32; dec ecx; jnz .L_sm_spills"
+        ),
+        default=False,
+    ),
+    "strongmem_stack_escape": MicroKernelSpec(
+        name="strongmem_stack_escape",
+        category="strongmem",
+        description="Stack frame escaped via LEA rdx, [rsp+8] before stores (negative safety guard: STRONGMEM fences must be preserved)",
+        asm=(
+            "mov ecx, 4; "
+            ".L_sm_esc: sub rsp, 32; lea rdx, [rsp+8]; mov qword ptr [rsp+8], rax; "
+            "mov qword ptr [rdx+8], rbx; add rax, qword ptr [rsp+8]; mov qword ptr [rsp+24], rax; "
+            "sub rdx, rsp; add rsp, 32; dec ecx; jnz .L_sm_esc"
+        ),
+        default=False,
+    ),
 }
 
 QUICKWIN_KERNEL_NAMES: tuple[str, ...] = (
