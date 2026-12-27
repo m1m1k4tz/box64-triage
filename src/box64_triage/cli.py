@@ -39,6 +39,8 @@ def _cmd_build(args: argparse.Namespace) -> int:
         reconfigure=args.reconfigure,
         box32=args.box32,
         box32_binfmt=args.box32_binfmt,
+        nogit=not args.with_git,
+        fast=args.fast,
         extra_cmake_args=args.cmake_arg,
     )
     if args.format == "json":
@@ -465,6 +467,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Explicit C compiler (auto-detects cross-compiler such as riscv64-linux-gnu-gcc-14 when cross-building).",
     )
     p_build.add_argument("--c-flags", default="-O1 -g1", help="CMAKE_C_FLAGS (default: '-O1 -g1').")
+    p_build.add_argument(
+        "--fast",
+        action="store_true",
+        help="Skip DWARF debug info (-O1 -g0 when --c-flags is default) for faster RV64/ARM64 cross-builds.",
+    )
+    p_build.add_argument(
+        "--with-git",
+        action="store_true",
+        help="Include git_head.h tracking (default passes -DNOGIT=1 to improve ccache hit rate across worktrees).",
+    )
     p_build.add_argument("-j", "--jobs", type=int, default=None, help="Parallel ninja jobs.")
     p_build.add_argument("--reconfigure", action="store_true", help="Force re-running CMake configure.")
     p_build.add_argument(
