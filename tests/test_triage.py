@@ -83,7 +83,17 @@ class ClassifierAndBuilderTests(unittest.TestCase):
             c_compiler="riscv64-linux-gnu-gcc-14",
         )
         self.assertIn("-DRV64=1", rv_cmd)
+        self.assertIn("-DBOX32=OFF", rv_cmd)
+        self.assertIn("-DNOGIT=1", rv_cmd)
         self.assertIn("-DCMAKE_C_COMPILER=riscv64-linux-gnu-gcc-14", rv_cmd)
+
+        from box64_triage.builder import build_ccache_env
+
+        cc_env = build_ccache_env("/tmp/box64", base_env={})
+        self.assertEqual(cc_env["CCACHE_BASEDIR"], str(Path("/tmp/box64").resolve()))
+        self.assertEqual(cc_env["CCACHE_NOHASHDIR"], "1")
+        self.assertIn("time_macros", cc_env["CCACHE_SLOPPINESS"])
+        self.assertEqual(cc_env["CCACHE_COMPRESS"], "1")
 
         script = generate_warm_wine_script("/tmp/clean_wine", "/tmp/work_wine", mode="auto")
         self.assertIn("fuse-overlayfs", script)

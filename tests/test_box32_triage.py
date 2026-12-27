@@ -60,12 +60,26 @@ class TestBox32BuildProfile(unittest.TestCase):
             "/tmp/fake_repo",
             "/tmp/build_rv64_box32",
             arch="rv64",
+            c_compiler="nonexistent-riscv64-gcc",
             box32=True,
             box32_binfmt=True,
         )
         self.assertIn("-DBOX32=ON", cmd_rv64)
         self.assertIn("-DBOX32_BINFMT=OFF", cmd_rv64)
         self.assertFalse(used_mold)
+
+        cmd_rv64_64only, _, _, _ = build_cmake_command(
+            "/tmp/fake_repo",
+            "/tmp/build_rv64",
+            arch="rv64",
+            c_compiler="nonexistent-riscv64-gcc",
+            box32=False,
+            fast=True,
+        )
+        self.assertIn("-DBOX32=OFF", cmd_rv64_64only)
+        self.assertIn("-DBOX32_BINFMT=OFF", cmd_rv64_64only)
+        self.assertIn("-DNOGIT=1", cmd_rv64_64only)
+        self.assertIn("-DCMAKE_C_FLAGS=-O1 -g0", cmd_rv64_64only)
 
     def test_validate_box32_support_warns_for_ppc64le(self) -> None:
         with tempfile.TemporaryDirectory() as td:
