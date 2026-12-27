@@ -3,13 +3,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+import functools
 import os
 from pathlib import Path
 import platform
 import shlex
 import shutil
 import subprocess
+import tempfile
 import time
 
 ARCH_CMAKE_FLAGS: dict[str, list[str]] = {
@@ -21,8 +24,8 @@ ARCH_CMAKE_FLAGS: dict[str, list[str]] = {
 }
 
 ARCH_CROSS_COMPILERS: dict[str, tuple[str, ...]] = {
-    "arm64": ("aarch64-linux-gnu-gcc-14", "aarch64-linux-gnu-gcc"),
-    "rv64": ("riscv64-linux-gnu-gcc-14", "riscv64-linux-gnu-gcc"),
+    "arm64": ("aarch64-linux-gnu-gcc-14", "aarch64-linux-gnu-gcc-13", "aarch64-linux-gnu-gcc"),
+    "rv64": ("riscv64-linux-gnu-gcc-14", "riscv64-linux-gnu-gcc-13", "riscv64-linux-gnu-gcc"),
     "la64": ("loongarch64-linux-gnu-gcc",),
     "ppc64le": ("powerpc64le-linux-gnu-gcc",),
 }
@@ -103,6 +106,42 @@ def detect_cross_compiler(
     return None
 
 
+@functools.lru_cache(maxsize=16)
+def compiler_supports_mold(c_compiler: str) -> bool:
+    """Probe whether `c_compiler` can link an executable with `-fuse-ld=mold`."""
+    if not c_compiler or shutil.which("mold") is None or shutil.which(c_compiler) is None:
+        return False
+    try:
+        with tempfile.TemporaryDirectory(prefix="box64-mold-probe-") as td:
+            out = Path(td) / "probe"
+            proc = subprocess.run(
+                [c_compiler, "-x", "c", "-", "-fuse-ld=mold", "-o", str(out)],
+                input="int main(void) { return 0; }\n",
+                text=True,
+                capture_output=True,
+                timeout=10,
+            )
+            return proc.returncode == 0 and out.is_file()
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def build_ccache_env(
+    box64_repo: str | Path,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Return a worktree-portable ccache environment so cross/PR builds share cache entries."""
+    env = dict(os.environ if base_env is None else base_env)
+    env.setdefault("CCACHE_BASEDIR", str(Path(box64_repo).resolve()))
+    env.setdefault("CCACHE_NOHASHDIR", "1")
+    env.setdefault(
+        "CCACHE_SLOPPINESS",
+        "time_macros,file_macro,include_file_mtime,include_file_ctime",
+    )
+    env.setdefault("CCACHE_COMPRESS", "1")
+    return env
+
+
 def validate_box32_support(
     box64_repo: str | Path,
     target_arch: str,
@@ -163,6 +202,8 @@ def build_cmake_command(
     use_ccache: bool = True,
     box32: bool = False,
     box32_binfmt: bool = False,
+    nogit: bool = True,
+    fast: bool = False,
     extra_cmake_args: list[str] | None = None,
 ) -> tuple[list[str], bool, bool, bool]:
     """Construct the fast incremental agent CMake configure command."""
@@ -174,10 +215,18 @@ def build_cmake_command(
 
     is_cross = target_arch != detect_host_arch()
     has_ninja = use_ninja and shutil.which("ninja") is not None
-    # Disable mold when cross-compiling (breaks cross-gcc CMake compiler checks)
-    has_mold = (not is_cross) and use_mold and shutil.which("mold") is not None
     has_ccache = use_ccache and shutil.which("ccache") is not None
     resolved_cc = detect_cross_compiler(target_arch, c_compiler=c_compiler)
+    if not is_cross:
+        has_mold = use_mold and shutil.which("mold") is not None
+    else:
+        has_mold = (
+            use_mold
+            and resolved_cc is not None
+            and compiler_supports_mold(resolved_cc)
+        )
+
+    eff_c_flags = "-O1 -g0" if (fast and c_flags == "-O1 -g1") else c_flags
 
     cmd = ["cmake", "-S", str(box64_repo), "-B", str(build_dir)]
     if has_ninja:
@@ -189,10 +238,17 @@ def build_cmake_command(
             cmd.append("-DBOX32_BINFMT=ON")
         elif is_cross:
             cmd.append("-DBOX32_BINFMT=OFF")
+    else:
+        # Box64's CMakeLists.txt defaults BOX32=ON; explicitly disable it for 64-bit-only
+        # builds to avoid compiling ~350 extra wrapped32/dynarec32 translation units.
+        cmd.append("-DBOX32=OFF")
+        cmd.append("-DBOX32_BINFMT=OFF")
+    if nogit:
+        cmd.append("-DNOGIT=1")
     if resolved_cc:
         cmd.append(f"-DCMAKE_C_COMPILER={resolved_cc}")
-    cmd.append(f"-DCMAKE_C_FLAGS={c_flags}")
-    cmd.append(f"-DCMAKE_C_FLAGS_RELWITHDEBINFO={c_flags}")
+    cmd.append(f"-DCMAKE_C_FLAGS={eff_c_flags}")
+    cmd.append(f"-DCMAKE_C_FLAGS_RELWITHDEBINFO={eff_c_flags}")
 
     if has_ccache:
         cmd.append("-DCMAKE_C_COMPILER_LAUNCHER=ccache")
@@ -220,6 +276,8 @@ def configure_and_build_agent(
     reconfigure: bool = False,
     box32: bool = False,
     box32_binfmt: bool = False,
+    nogit: bool = True,
+    fast: bool = False,
     extra_cmake_args: list[str] | None = None,
 ) -> BuildResult:
     """Configure (if needed) and build Box64 with the fast agent profile."""
@@ -239,13 +297,16 @@ def configure_and_build_agent(
         c_flags=c_flags,
         box32=box32,
         box32_binfmt=box32_binfmt,
+        nogit=nogit,
+        fast=fast,
         extra_cmake_args=extra_cmake_args,
     )
+    run_env = build_ccache_env(repo) if has_ccache else None
 
     cfg_sec = 0.0
     if reconfigure or not (bdir / "CMakeCache.txt").exists():
         t0 = time.monotonic()
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=run_env)
         cfg_sec = time.monotonic() - t0
         if proc.returncode != 0:
             tail = "\n".join((proc.stderr or proc.stdout).splitlines()[-40:])
@@ -270,7 +331,7 @@ def configure_and_build_agent(
     njobs = jobs or os.cpu_count() or 4
     build_cmd = ["cmake", "--build", str(bdir), f"-j{njobs}"]
     t1 = time.monotonic()
-    bproc = subprocess.run(build_cmd, capture_output=True, text=True)
+    bproc = subprocess.run(build_cmd, capture_output=True, text=True, env=run_env)
     build_sec = time.monotonic() - t1
     tail = "\n".join((bproc.stderr or bproc.stdout).splitlines()[-40:])
 
