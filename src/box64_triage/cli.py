@@ -18,6 +18,7 @@ from .bench import (
 )
 from .box32_suite import BOX32_PROBES, run_box32_regression_suite
 from .builder import configure_and_build_agent, default_build_dir, generate_warm_wine_script
+from .gpu_suite import GPU_PROBES, format_gpu_report, run_gpu_suite
 from .pr_test import DEFAULT_UPSTREAM_URL, render_pr_test_markdown, run_pr_regression_test
 from .qemu import probe_all_rv64_profiles
 from .report import render_rca_markdown, write_rca_bundle
@@ -425,6 +426,32 @@ def _cmd_pr_test(args: argparse.Namespace) -> int:
     return 0 if report.get("status") == "pass" else 1
 
 
+def _cmd_gpu_test(args: argparse.Namespace) -> int:
+    box64_bin = args.box64 or str(Path(args.build_dir) / "box64")
+    cases = [c.strip() for c in args.cases.split(",") if c.strip()] if args.cases else None
+    report = run_gpu_suite(
+        box64_bin,
+        arch=args.arch,
+        cases=cases,
+        qemu_bin=args.qemu,
+        qemu_cpu=args.qemu_cpu,
+        rv64_profile=args.rv64_profile,
+        sysroot=args.sysroot,
+        no_qemu=args.no_qemu,
+        timeout=args.timeout,
+    )
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report.to_dict(), indent=2) + "\n", encoding="utf-8")
+
+    if args.format == "json":
+        sys.stdout.write(json.dumps(report.to_dict(), indent=2) + "\n")
+    else:
+        sys.stdout.write(format_gpu_report(report) + "\n")
+    return 0 if report.passed else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="box64-triage",
@@ -748,6 +775,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_b32.add_argument("--format", choices=("text", "json"), default="text")
     p_b32.add_argument("-o", "--out", default=None, help="Optional path to write full JSON report.")
     p_b32.set_defaults(func=_cmd_box32_test)
+
+    # gpu-test (CUDA / NVML / ROCm mock-native runtime verification)
+    p_gpu = sub.add_parser(
+        "gpu-test",
+        help="Compile and run mock-native CUDA/NVML/ROCm runtime E2E probes under Box64.",
+    )
+    p_gpu.add_argument("--box64", default=None, help="Path to box64 binary (default: <build-dir>/box64).")
+    p_gpu.add_argument("--build-dir", default="/tmp/box64-build-agent", help="Fallback build dir for --box64.")
+    p_gpu.add_argument("--arch", default="x86_64", choices=("x86_64", "rv64", "arm64", "la64", "ppc64le"))
+    p_gpu.add_argument(
+        "--cases",
+        default=None,
+        help=f"Comma-separated probe names (default: all -> {','.join(GPU_PROBES.keys())}).",
+    )
+    p_gpu.add_argument("--qemu", default=None, help="Explicit QEMU user-mode binary.")
+    p_gpu.add_argument("--qemu-cpu", default=None, help="Explicit QEMU -cpu string.")
+    p_gpu.add_argument("--rv64-profile", default=None, help="Named RV64 QEMU profile.")
+    p_gpu.add_argument("--sysroot", default=None, help="Target sysroot for QEMU -L.")
+    p_gpu.add_argument("--no-qemu", action="store_true", help="Run Box64 natively without QEMU.")
+    p_gpu.add_argument("--timeout", type=float, default=30.0)
+    p_gpu.add_argument("--format", choices=("text", "json"), default="text")
+    p_gpu.add_argument("-o", "--out", default=None, help="Optional path to write full JSON report.")
+    p_gpu.set_defaults(func=_cmd_gpu_test)
 
     return parser
 
