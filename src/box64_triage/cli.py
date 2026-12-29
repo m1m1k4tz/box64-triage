@@ -23,6 +23,7 @@ from .pr_test import DEFAULT_UPSTREAM_URL, render_pr_test_markdown, run_pr_regre
 from .qemu import probe_all_rv64_profiles
 from .report import render_rca_markdown, write_rca_bundle
 from .router import BOX32_AB_PRESETS, run_ab_pipeline, run_triage_pipeline, run_wrapper_pipeline
+from .strongmem_suite import format_strongmem_report, run_strongmem_suite
 
 
 def _cmd_build(args: argparse.Namespace) -> int:
@@ -452,6 +453,31 @@ def _cmd_gpu_test(args: argparse.Namespace) -> int:
     return 0 if report.passed else 1
 
 
+def _cmd_strongmem_test(args: argparse.Namespace) -> int:
+    box64_bin = args.box64 or str(Path(args.build_dir) / "box64")
+    report = run_strongmem_suite(
+        box64_bin,
+        arch=args.arch,
+        qemu_bin=args.qemu,
+        qemu_cpu=args.qemu_cpu,
+        rv64_profile=args.rv64_profile,
+        sysroot=args.sysroot,
+        no_qemu=args.no_qemu,
+        smoke_iters=args.smoke_iters,
+        timeout=args.timeout,
+    )
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report.to_dict(), indent=2) + "\n", encoding="utf-8")
+
+    if args.format == "json":
+        sys.stdout.write(json.dumps(report.to_dict(), indent=2) + "\n")
+    else:
+        sys.stdout.write(format_strongmem_report(report) + "\n")
+    return 0 if report.passed else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="box64-triage",
@@ -798,6 +824,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_gpu.add_argument("--format", choices=("text", "json"), default="text")
     p_gpu.add_argument("-o", "--out", default=None, help="Optional path to write full JSON report.")
     p_gpu.set_defaults(func=_cmd_gpu_test)
+
+    # strongmem-test (STRONGMEM / x86-TSO #5027/#4606 barrier & litmus verification)
+    p_sm = sub.add_parser(
+        "strongmem-test",
+        help="Verify STRONGMEM SMREAD/SMEND barrier emission (#5027/#4606) and run MP smoke test.",
+    )
+    p_sm.add_argument("--box64", default=None, help="Path to box64 binary (default: <build-dir>/box64).")
+    p_sm.add_argument("--build-dir", default="/tmp/box64-build-agent", help="Fallback build dir for --box64.")
+    p_sm.add_argument("--arch", default="rv64", choices=("arm64", "rv64", "la64", "ppc64le"))
+    p_sm.add_argument("--qemu", default=None, help="Explicit QEMU user-mode binary.")
+    p_sm.add_argument("--qemu-cpu", default=None, help="Explicit QEMU -cpu string (default on arm64: cortex-a53 + max).")
+    p_sm.add_argument("--rv64-profile", default=None, help="Named RV64 QEMU profile.")
+    p_sm.add_argument("--sysroot", default=None, help="Target sysroot for QEMU -L.")
+    p_sm.add_argument("--no-qemu", action="store_true", help="Run Box64 natively without QEMU.")
+    p_sm.add_argument("--smoke-iters", type=int, default=50000, help="Iterations for multi-threaded MP smoke test.")
+    p_sm.add_argument("--timeout", type=float, default=30.0)
+    p_sm.add_argument("--format", choices=("text", "json"), default="text")
+    p_sm.add_argument("-o", "--out", default=None, help="Optional path to write full JSON report.")
+    p_sm.set_defaults(func=_cmd_strongmem_test)
 
     return parser
 
