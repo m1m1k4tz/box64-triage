@@ -204,6 +204,9 @@ nvmlReturn_t nvmlDeviceGetName(nvmlDevice_t device, char *name, unsigned int len
 _MOCK_LIBAMDHIP_C = r"""
 #include <stdint.h>
 
+typedef void (*hipStreamCallback_t)(void *stream, uint32_t status, void *userData);
+typedef void (*hipHostFn_t)(void *userData);
+
 int hipGetDeviceCount(int *count) {
     if (!count) return 1;
     *count = 1;
@@ -215,13 +218,81 @@ int hipDriverGetVersion(int *driverVersion) {
     *driverVersion = 60200000;
     return 0;
 }
+
+uint32_t hipStreamAddCallback(void *stream, hipStreamCallback_t cb, void *userData, unsigned int flags) {
+    (void)flags;
+    if (!cb) return 1;
+    cb(stream, 0, userData);
+    return 0;
+}
+
+uint32_t hipLaunchHostFunc(void *stream, hipHostFn_t fn, void *userData) {
+    (void)stream;
+    if (!fn) return 1;
+    fn(userData);
+    return 0;
+}
 """
 
 _MOCK_LIBHSA_C = r"""
 #include <stdint.h>
 
+typedef struct { uint64_t handle; } hsa_agent_t;
+
 int hsa_init(void) { return 0; }
 int hsa_shut_down(void) { return 0; }
+
+uint32_t hsa_iterate_agents(uint32_t (*callback)(hsa_agent_t agent, void *data), void *data) {
+    if (!callback) return 1;
+    hsa_agent_t a = { 0x1122334455667788ULL };
+    return callback(a, data);
+}
+"""
+
+_MOCK_LIBCUDART_C = r"""
+#include <stdint.h>
+
+typedef void (*cudaStreamCallback_t)(void *stream, uint32_t status, void *userData);
+typedef void (*cudaHostFn_t)(void *userData);
+
+uint32_t cudaGetDeviceCount(int *count) {
+    if (!count) return 1;
+    *count = 1;
+    return 0;
+}
+
+uint32_t cudaRuntimeGetVersion(int *version) {
+    if (!version) return 1;
+    *version = 12040;
+    return 0;
+}
+
+uint32_t cudaStreamAddCallback(void *stream, cudaStreamCallback_t cb, void *userData, unsigned int flags) {
+    (void)flags;
+    if (!cb) return 1;
+    cb(stream, 0, userData);
+    return 0;
+}
+
+uint32_t cudaLaunchHostFunc(void *stream, cudaHostFn_t fn, void *userData) {
+    (void)stream;
+    if (!fn) return 1;
+    fn(userData);
+    return 0;
+}
+"""
+
+_MOCK_LIBROCMSMI_C = r"""
+#include <stdint.h>
+
+uint32_t rsmi_init(uint64_t flags) { (void)flags; return 0; }
+uint32_t rsmi_shut_down(void) { return 0; }
+
+uint32_t rsmi_num_monitor_devices(uint32_t *num_devices) {
+    if (!num_devices) return 1;
+    *num_devices = 2;
+    return 0;
+}
 """
 
 _PROBE_CUDA_PROCADDR_VERSIONED = r"""
@@ -502,10 +573,26 @@ int main(void) {
 
 _PROBE_ROCM_HIP_HSA = r"""
 #include <dlfcn.h>
+#include <stdint.h>
 #include <stdio.h>
 
+typedef struct { uint64_t handle; } hsa_agent_t;
 typedef int (*hipGetDeviceCount_fn)(int *);
+typedef uint32_t (*hipStreamAddCallback_fn)(void *, void (*)(void *, uint32_t, void *), void *, unsigned int);
+typedef uint32_t (*hipLaunchHostFunc_fn)(void *, void (*)(void *), void *);
 typedef int (*hsa_init_fn)(void);
+typedef uint32_t (*hsa_iterate_agents_fn)(uint32_t (*)(hsa_agent_t, void *), void *);
+
+static int g_hip_hits = 0;
+static uint64_t g_hsa_agent_seen = 0;
+
+static void hip_stream_cb(void *s, uint32_t st, void *ud) { (void)s; (void)st; g_hip_hits += *(int *)ud; }
+static void hip_host_cb(void *ud) { g_hip_hits += *(int *)ud; }
+static uint32_t hsa_agent_cb(hsa_agent_t a, void *ud) {
+    g_hsa_agent_seen = a.handle;
+    *(int *)ud += 1;
+    return 0;
+}
 
 int main(void) {
     void *hip = dlopen("libamdhip64.so", RTLD_NOW);
@@ -516,13 +603,87 @@ int main(void) {
         return 1;
     }
     hipGetDeviceCount_fn get_cnt = (hipGetDeviceCount_fn)dlsym(hip, "hipGetDeviceCount");
+    hipStreamAddCallback_fn add_cb = (hipStreamAddCallback_fn)dlsym(hip, "hipStreamAddCallback");
+    hipLaunchHostFunc_fn launch_fn = (hipLaunchHostFunc_fn)dlsym(hip, "hipLaunchHostFunc");
     hsa_init_fn hsa_init = (hsa_init_fn)dlsym(hsa, "hsa_init");
-    int count = -1;
-    if (!get_cnt || !hsa_init || get_cnt(&count) != 0 || count != 1 || hsa_init() != 0) {
-        fprintf(stderr, "FAIL: ROCm HIP/HSA symbol call failed (count=%d)\n", count);
+    hsa_iterate_agents_fn iter_agents = (hsa_iterate_agents_fn)dlsym(hsa, "hsa_iterate_agents");
+    int count = -1, one = 1, agent_cnt = 0;
+    if (!get_cnt || !add_cb || !launch_fn || !hsa_init || !iter_agents ||
+        get_cnt(&count) != 0 || count != 1 || hsa_init() != 0 ||
+        add_cb(NULL, hip_stream_cb, &one, 0) != 0 ||
+        launch_fn(NULL, hip_host_cb, &one) != 0 ||
+        iter_agents(hsa_agent_cb, &agent_cnt) != 0 ||
+        g_hip_hits != 2 || agent_cnt != 1 || g_hsa_agent_seen != 0x1122334455667788ULL) {
+        fprintf(stderr, "FAIL: ROCm HIP/HSA call/callback failed (count=%d hip_hits=%d agents=%d handle=0x%llx)\n",
+                count, g_hip_hits, agent_cnt, (unsigned long long)g_hsa_agent_seen);
         return 2;
     }
     printf("PASS: rocm_hip_hsa_load\n");
+    return 0;
+}
+"""
+
+_PROBE_CUDART = r"""
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+
+typedef uint32_t (*cudaGetDeviceCount_fn)(int *);
+typedef uint32_t (*cudaRuntimeGetVersion_fn)(int *);
+typedef uint32_t (*cudaStreamAddCallback_fn)(void *, void (*)(void *, uint32_t, void *), void *, unsigned int);
+typedef uint32_t (*cudaLaunchHostFunc_fn)(void *, void (*)(void *), void *);
+
+static int g_rt_hits = 0;
+static void rt_stream_cb(void *s, uint32_t st, void *ud) { (void)s; (void)st; g_rt_hits += *(int *)ud; }
+static void rt_host_cb(void *ud) { g_rt_hits += *(int *)ud; }
+
+int main(void) {
+    void *h = dlopen("libcudart.so.12", RTLD_NOW);
+    if (!h) {
+        fprintf(stderr, "FAIL: dlopen(libcudart.so.12) failed: %s\n", dlerror());
+        return 1;
+    }
+    cudaGetDeviceCount_fn get_cnt = (cudaGetDeviceCount_fn)dlsym(h, "cudaGetDeviceCount");
+    cudaRuntimeGetVersion_fn get_ver = (cudaRuntimeGetVersion_fn)dlsym(h, "cudaRuntimeGetVersion");
+    cudaStreamAddCallback_fn add_cb = (cudaStreamAddCallback_fn)dlsym(h, "cudaStreamAddCallback");
+    cudaLaunchHostFunc_fn launch_fn = (cudaLaunchHostFunc_fn)dlsym(h, "cudaLaunchHostFunc");
+    int cnt = -1, ver = -1, one = 1;
+    if (!get_cnt || !get_ver || !add_cb || !launch_fn ||
+        get_cnt(&cnt) != 0 || cnt != 1 || get_ver(&ver) != 0 || ver != 12040 ||
+        add_cb(NULL, rt_stream_cb, &one, 0) != 0 || launch_fn(NULL, rt_host_cb, &one) != 0 ||
+        g_rt_hits != 2) {
+        fprintf(stderr, "FAIL: libcudart calls/callbacks failed (cnt=%d ver=%d hits=%d)\n", cnt, ver, g_rt_hits);
+        return 2;
+    }
+    printf("PASS: cudart_runtime_and_callbacks\n");
+    return 0;
+}
+"""
+
+_PROBE_ROCM_SMI = r"""
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+
+typedef uint32_t (*rsmi_init_fn)(uint64_t);
+typedef uint32_t (*rsmi_num_monitor_devices_fn)(uint32_t *);
+typedef uint32_t (*rsmi_shut_down_fn)(void);
+
+int main(void) {
+    void *h = dlopen("librocm_smi64.so.1", RTLD_NOW);
+    if (!h) {
+        fprintf(stderr, "FAIL: dlopen(librocm_smi64.so.1) failed: %s\n", dlerror());
+        return 1;
+    }
+    rsmi_init_fn init = (rsmi_init_fn)dlsym(h, "rsmi_init");
+    rsmi_num_monitor_devices_fn num = (rsmi_num_monitor_devices_fn)dlsym(h, "rsmi_num_monitor_devices");
+    rsmi_shut_down_fn shut = (rsmi_shut_down_fn)dlsym(h, "rsmi_shut_down");
+    uint32_t devs = 0;
+    if (!init || !num || !shut || init(0) != 0 || num(&devs) != 0 || devs != 2 || shut() != 0) {
+        fprintf(stderr, "FAIL: librocm_smi64 calls failed (devs=%u)\n", devs);
+        return 2;
+    }
+    printf("PASS: rocm_smi_load\n");
     return 0;
 }
 """
@@ -549,21 +710,31 @@ GPU_PROBES: dict[str, dict[str, str]] = {
         "description": "cuOccupancyMaxPotentialBlockSize CUoccupancyB2DSize guest callback (exposes missing GOM wrapper)",
         "source": _PROBE_CUDA_OCCUPANCY_CB,
     },
+    "cudart_runtime_and_callbacks": {
+        "description": "libcudart.so.12 runtime calls + cudaStreamAddCallback/cudaLaunchHostFunc callbacks",
+        "source": _PROBE_CUDART,
+    },
     "nvml_compat": {
         "description": "NVML v2 basic calls + legacy unversioned nvmlInit/nvmlDeviceGetCount (exposes //GO stubs)",
         "source": _PROBE_NVML_COMPAT,
     },
     "rocm_hip_hsa_load": {
-        "description": "dlopen + call native libamdhip64.so & libhsa-runtime64.so.1 (exposes missing ROCm wrappers)",
+        "description": "libamdhip64.so + libhsa-runtime64.so.1 load, calls, and HIP/HSA callback bridges",
         "source": _PROBE_ROCM_HIP_HSA,
+    },
+    "rocm_smi_load": {
+        "description": "librocm_smi64.so.1 load and rsmi_init / rsmi_num_monitor_devices / rsmi_shut_down",
+        "source": _PROBE_ROCM_SMI,
     },
 }
 
 _MOCK_LIBS: tuple[tuple[str, str], ...] = (
     ("libcuda.so.1", _MOCK_LIBCUDA_C),
+    ("libcudart.so.12", _MOCK_LIBCUDART_C),
     ("libnvidia-ml.so.1", _MOCK_LIBNVML_C),
     ("libamdhip64.so", _MOCK_LIBAMDHIP_C),
     ("libhsa-runtime64.so.1", _MOCK_LIBHSA_C),
+    ("librocm_smi64.so.1", _MOCK_LIBROCMSMI_C),
 )
 
 
